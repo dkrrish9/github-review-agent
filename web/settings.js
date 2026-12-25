@@ -7,6 +7,7 @@
 
 const API = "api/settings";
 const KEY_API = "api/api-key";
+const OPENAI_KEY_API = "api/openai-key";
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 // The short names "--model" takes in a comment, as in resolve_model in review-agent.sh. Their models
 // are offered in the model lists, along with any other model the settings already use.
@@ -23,8 +24,12 @@ const METHODS = [
   ["claude-cli", "Claude Code CLI"],
   ["claude-api", "Claude API (API key)"],
   ["agy", "Antigravity CLI (agy)"],
+  ["openai-api", "OpenAI-compatible API (NIM / Gemini / OpenRouter)"],
 ];
-const ROLE_METHODS = { admin: ["claude-cli", "claude-api", "agy"], contributor: ["claude-cli", "claude-api"] };
+const ROLE_METHODS = {
+  admin: ["claude-cli", "claude-api", "agy", "openai-api"],
+  contributor: ["claude-cli", "claude-api", "openai-api"],
+};
 const USER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
 const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}\/(?!\.\.?$)[A-Za-z0-9._-]{1,100}$/;
 
@@ -41,9 +46,11 @@ const state = {
   errors: {},
   saving: false,
   status: null,
-  // The API key card: whether a key is being saved or removed, and how that went
+  // The API key cards: whether a key is being saved or removed, and how that went
   keySaving: false,
   keyStatus: null,
+  openaiKeySaving: false,
+  openaiKeyStatus: null,
 };
 
 // The key field is made once and moved into each re-render, so what is typed stays in the field
@@ -64,6 +71,26 @@ const keyInput = el("input", {
     if (event.key === "Enter") {
       event.preventDefault();
       saveKey();
+    }
+  },
+});
+
+const openaiKeyInput = el("input", {
+  type: "password",
+  class: "key-input",
+  placeholder: "nvapi-... / AIza... / sk-...",
+  "aria-label": "OpenAI-compatible API key",
+  "data-focus": "openai-api-key",
+  autocomplete: "off",
+  autocapitalize: "off",
+  spellcheck: "false",
+  "data-1p-ignore": "",
+  "data-lpignore": "true",
+  oninput: () => renderOpenaiKeyButtons(),
+  onkeydown: (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      saveOpenaiKey();
     }
   },
 });
@@ -90,6 +117,8 @@ function editable(settings, info = {}) {
       const agy = entry.agy_models?.length ? entry.agy_models : info.agy_models || [];
       if (agy.length) result.agy_models = [...agy];
     }
+    const openai = entry.openai_models?.length ? entry.openai_models : info.openai_models || [];
+    if (openai.length) result.openai_models = [...openai];
     return result;
   };
   return {
@@ -100,8 +129,9 @@ function editable(settings, info = {}) {
   };
 }
 
-// Whether the agent has a Claude API key, from the settings page or from .env
+// Whether the agent has API keys, from the settings page or from .env
 const hasApiKey = () => Boolean(state.info.api_key?.source);
+const hasOpenaiKey = () => Boolean(state.info.openai_api_key?.source);
 
 function dirty() {
   return state.settings !== null && JSON.stringify(state.settings) !== state.saved;
@@ -355,6 +385,36 @@ function agyFields(entry, label) {
   ];
 }
 
+// OpenAI-compatible model ID and its fallback, for a row whose methods include openai-api
+function openaiFields(entry, label) {
+  const [model = "", fallback = ""] = entry.openai_models || [];
+  const update = (nextModel, nextFallback) => {
+    const list = [nextModel.trim(), nextFallback.trim()].filter(Boolean);
+    entry.openai_models = [...new Set(list)];
+    renderSaveBar();
+  };
+  return [
+    el("label", { class: "model-field new-line" }, el("span", { class: "muted small", text: "OpenAI/NIM model" }),
+      el("input", {
+        type: "text",
+        value: model,
+        placeholder: "qwen/qwen3-coder-480b-a35b-instruct",
+        "aria-label": `${label}: OpenAI/NIM model`,
+        "data-focus": `${label}: OpenAI/NIM model`,
+        oninput: (event) => update(event.target.value, fallback),
+      })),
+    el("label", { class: "model-field" }, el("span", { class: "muted small", text: "OpenAI/NIM fallback model" }),
+      el("input", {
+        type: "text",
+        value: fallback,
+        placeholder: "deepseek-ai/deepseek-r1",
+        "aria-label": `${label}: OpenAI/NIM fallback model`,
+        "data-focus": `${label}: OpenAI/NIM fallback model`,
+        oninput: (event) => update(model, event.target.value),
+      })),
+  ];
+}
+
 function modelRow(role, label, note) {
   const entry = state.settings.models[role];
   const [model = KNOWN_MODELS[1], fallback = ""] = entry.models;
@@ -362,7 +422,10 @@ function modelRow(role, label, note) {
   const options = modelOptions();
   const methods = METHODS.filter(([id]) => ROLE_METHODS[role].includes(id));
   const usesAgy = role === "admin" && entry.backends.includes("agy");
-  return el("div", { class: `model-row${usesAgy ? " with-agy" : ""}` },
+  const usesOpenai = entry.backends.includes("openai-api");
+  const extraRows = (usesAgy ? 1 : 0) + (usesOpenai ? 1 : 0);
+  const rowClass = extraRows ? `model-row rows-${2 + extraRows}` : "model-row";
+  return el("div", { class: rowClass },
     el("div", { class: "model-role" }, el("strong", { text: label }), el("div", { class: "muted small" }, note)),
     el("label", { class: "model-field" }, el("span", { class: "muted small", text: "Method" }),
       select(`${label}: method`, methods, method, (value) => {
@@ -389,7 +452,8 @@ function modelRow(role, label, note) {
         entry.effort = value;
         render();
       })),
-    usesAgy ? agyFields(entry, label) : null);
+    usesAgy ? agyFields(entry, label) : null,
+    usesOpenai ? openaiFields(entry, label) : null);
 }
 
 function modelsCard() {
@@ -398,7 +462,8 @@ function modelsCard() {
   const missing = adminAgy ? agyMissing() : [];
   return card("Method and models",
     ["The method writes the reply: the Claude Code CLI with this machine's Claude login, which can read the code and run commands; " +
-      "the Claude API with the API key, which answers from the diff and the discussion in the prompt; or the Antigravity CLI. " +
+      "the Claude API with the API key, which answers from the diff and the discussion in the prompt; the Antigravity CLI; " +
+      "or an OpenAI-compatible API (NVIDIA NIM, Gemini API, OpenRouter, Groq), which also answers from the prompt. " +
       "The fallback method, and the fallback model, are tried when the first one fails, for example when its usage limit is reached. " +
       "The default and fallback models and the effort are for the Claude methods. The Antigravity models are for agy, " +
       "and each one's effort is in its name."],
@@ -406,7 +471,10 @@ function modelsCard() {
       modelRow("admin", "Admins", [code("--method"), ", ", code("--model"), " and ", code("--effort"), " in a comment override these for one reply."]),
       modelRow("contributor", "Contributors", "Contributors can't choose another method or model, and can't use agy.")),
     used.includes("claude-api") && !hasApiKey()
-      ? el("p", { class: "field-warning" }, "No API key is set, so the Claude API method will fail. Add one under Claude API key below.")
+      ? el("p", { class: "field-warning" }, "No Claude API key is set, so the Claude API method will fail. Add one under Claude API key below.")
+      : null,
+    used.includes("openai-api") && !hasOpenaiKey()
+      ? el("p", { class: "field-warning" }, "No OpenAI-compatible API key is set, so the OpenAI-compatible API method will fail. Add one below.")
       : null,
     missing.length
       ? el("p", { class: "field-warning" }, "agy doesn't offer ", missing.flatMap((id, i) => [i ? ", " : "", code(id)]),
@@ -449,15 +517,17 @@ function commentOptionsCard() {
       example("review this PR --method api",
         `The Claude API instead of the CLI, with the admins' model (${model}). It answers from the diff and the discussion, and can't run commands or push.${noKey}`),
       example("review this PR --method api --model fable --effort high", `The Claude API with ${fable} at high effort`),
-      agyExample ? example(`review this PR --method agy --model ${agyExample}`, `The Antigravity CLI with ${agyName(agyExample)}`) : null),
+      agyExample ? example(`review this PR --method agy --model ${agyExample}`, `The Antigravity CLI with ${agyName(agyExample)}`) : null,
+      example("review this PR --method nvidia --model deepseek-ai/deepseek-r1", "The OpenAI-compatible API (NVIDIA NIM) with DeepSeek R1")),
     el("dl", { class: "options-ref" },
       el("dt", {}, code("--model")),
       el("dd", {}, list(Object.entries(MODEL_ALIASES).map(([alias, id]) => [alias, modelName(id)])), ", or a full model ID such as ", code(MODEL_ALIASES.sonnet),
-        agyIds.length ? ["; with ", code("--method agy"), ", one of agy's: ", list(agyIds.map((id) => [id]))] : ""),
+        agyIds.length ? ["; with ", code("--method agy"), ", one of agy's: ", list(agyIds.map((id) => [id]))] : "",
+        "; with ", code("--method openai"), " / ", code("--method nvidia"), ", any model ID from your configured endpoint"),
       el("dt", {}, code("--effort")),
       el("dd", {}, list(EFFORTS.map((effort) => [effort]))),
       el("dt", {}, code("--method")),
-      el("dd", {}, list([["cli", "Claude Code CLI"], ["api", "Claude API"], ["agy", "Antigravity CLI"]]))));
+      el("dd", {}, list([["cli", "Claude Code CLI"], ["api", "Claude API"], ["agy", "Antigravity CLI"], ["openai", "OpenAI-compatible API (alias: nvidia / nim)"]]))));
 }
 
 // The Claude API key: where the agent gets it from, a field to save a new one, and a button to
@@ -558,6 +628,103 @@ async function removeKey() {
   render();
 }
 
+// OpenAI-compatible API key (NVIDIA NIM, Gemini OpenAI endpoint, OpenRouter, Groq, etc.)
+function openaiKeyCard() {
+  const key = state.info.openai_api_key || {};
+  const baseUrl = state.info.openai_base_url || "https://integrate.api.nvidia.com/v1";
+  const ending = key.hint ? [" It ends in ", code(key.hint), "."] : "";
+  let current;
+  if (key.source === "settings") {
+    const when = key.saved_at ? ` on ${new Date(key.saved_at).toLocaleString()}` : "";
+    current = el("p", { class: "key-current" }, el("strong", { text: "Saved here" }), `${when}${key.saved_by ? ` by ${key.saved_by}` : ""}.`, ending,
+      key.env_key ? [" ", code("OPENAI_API_KEY"), " in .env is also set, and isn't used while this one is saved."] : "");
+  } else if (key.source === "env") {
+    current = el("p", { class: "key-current" }, el("strong", { text: "From .env" }), " (", code("OPENAI_API_KEY"), ").", ending,
+      " A key saved here replaces it.");
+  } else {
+    current = el("p", { class: "field-warning" }, "No key is set, so the OpenAI-compatible API method fails until one is added.");
+  }
+  const status = state.openaiKeyStatus;
+  return card("OpenAI-compatible API key",
+    ["For the ", code("openai-api"), " method (currently pointed at ", code(baseUrl), "). Change ", code("OPENAI_BASE_URL"), " in ", code(".env"),
+      " for NVIDIA NIM, Google AI Studio, OpenRouter, Groq, or another OpenAI-compatible provider. ",
+      "The key is checked before saving and stored in a mode 600 file on the server."],
+    current,
+    el("div", { class: "add-row" },
+      openaiKeyInput,
+      el("button", { type: "button", class: "button primary", id: "openai-key-save", text: key.source === "settings" ? "Replace key" : "Save key", onclick: saveOpenaiKey })),
+    state.openaiKeySaving ? el("p", { class: "muted small key-status", text: state.openaiKeySaving === "remove" ? "Removing..." : "Checking the key..." }) : null,
+    !state.openaiKeySaving && status?.error ? el("p", { class: "field-error", text: status.error }) : null,
+    !state.openaiKeySaving && status?.done ? el("p", { class: "field-ok", text: status.done }) : null,
+    key.source === "settings"
+      ? el("button", { type: "button", class: "link-button danger", id: "openai-key-remove", text: "Remove the saved key", onclick: removeOpenaiKey })
+      : null);
+}
+
+function renderOpenaiKeyButtons() {
+  const save = $("openai-key-save");
+  const remove = $("openai-key-remove");
+  if (save) save.disabled = Boolean(state.openaiKeySaving) || !openaiKeyInput.value.trim();
+  if (remove) remove.disabled = Boolean(state.openaiKeySaving);
+}
+
+async function openaiKeyRequest(method, body) {
+  const response = await fetch(OPENAI_KEY_API, {
+    method,
+    cache: "no-store",
+    headers: body ? { "content-type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let data = {};
+  try {
+    data = await response.json();
+  } catch {
+    // Not JSON
+  }
+  if (!response.ok) throw new Error(data.error || `The settings API answered HTTP ${response.status}`);
+  return data;
+}
+
+async function saveOpenaiKey() {
+  const key = openaiKeyInput.value.trim();
+  if (!key || state.openaiKeySaving) return;
+  state.openaiKeySaving = "save";
+  state.openaiKeyStatus = null;
+  render();
+  try {
+    const data = await openaiKeyRequest("PUT", { key });
+    state.info.openai_api_key = data.openai_api_key;
+    openaiKeyInput.value = "";
+    state.openaiKeyStatus = { done: "Saved. The agent uses this key from the next reply." };
+  } catch (error) {
+    state.openaiKeyStatus = { error: error.message };
+  } finally {
+    state.openaiKeySaving = false;
+  }
+  render();
+}
+
+async function removeOpenaiKey() {
+  if (state.openaiKeySaving) return;
+  const fallback = state.info.openai_api_key?.env_key
+    ? "The key in .env (OPENAI_API_KEY) will be used instead."
+    : "No key will be left, so the OpenAI-compatible API method will fail until one is added.";
+  if (!confirm(`Remove the saved OpenAI-compatible API key? ${fallback}`)) return;
+  state.openaiKeySaving = "remove";
+  state.openaiKeyStatus = null;
+  render();
+  try {
+    const data = await openaiKeyRequest("DELETE");
+    state.info.openai_api_key = data.openai_api_key;
+    state.openaiKeyStatus = { done: "Removed." };
+  } catch (error) {
+    state.openaiKeyStatus = { error: `Not removed: ${error.message}` };
+  } finally {
+    state.openaiKeySaving = false;
+  }
+  render();
+}
+
 function intro() {
   const bot = state.info.bot ? `@${state.info.bot}` : "the bot";
   return el("div", { class: "settings-intro" },
@@ -578,7 +745,7 @@ function render(focusKey) {
   const caret = !focusKey && (active?.type === "text" || active?.type === "password") ? [active.selectionStart, active.selectionEnd] : null;
   const scroll = main.scrollTop;
 
-  main.replaceChildren(intro(), adminsCard(), contributorsCard(), modelsCard(), apiKeyCard(), commentOptionsCard());
+  main.replaceChildren(intro(), adminsCard(), contributorsCard(), modelsCard(), apiKeyCard(), openaiKeyCard(), commentOptionsCard());
   main.scrollTop = scroll;
   const field = key ? main.querySelector(`[data-focus="${CSS.escape(key)}"]`) : null;
   if (field) {
@@ -587,6 +754,7 @@ function render(focusKey) {
   }
   renderSaveBar();
   renderKeyButtons();
+  renderOpenaiKeyButtons();
 }
 
 function problems() {

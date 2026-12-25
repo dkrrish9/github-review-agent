@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Interactive setup for the review agent. It stops the service, asks which AI
-# backend to use (Claude Code CLI, Claude API or Antigravity CLI), tests each
-# choice right away, and once you type "done" saves the settings to .env and
-# redeploys the service. Quitting early starts the service again unchanged.
+# backend to use (Claude Code CLI, Claude API, Antigravity CLI, or an
+# OpenAI-compatible API such as NVIDIA NIM), tests each choice right away, and
+# once you type "done" saves the settings to .env and redeploys the service.
+# Quitting early starts the service again unchanged.
 # ==============================================================================
 set -uo pipefail
 
@@ -89,6 +90,8 @@ set -a; source "$AGENT_ENV"; set +a
 declare -A PENDING=()
 # A new Claude API key, saved to API_KEY_FILE (not .env) when you type "done"
 NEW_API_KEY=""
+# A new OpenAI-compatible API key, saved to OPENAI_API_KEY_FILE (not .env) when you type "done"
+NEW_OPENAI_KEY=""
 
 heading "GitHub"
 is_placeholder() { [ -z "$1" ] || [[ "$1" == *your* ]]; }
@@ -111,25 +114,27 @@ else
   fail "GitHub rejected the token; the agent can't read or post comments until it's fixed"
 fi
 
-# Load run_claude_cli, run_claude_api, run_agy and the defaults without re-reading .env
+# Load run_claude_cli, run_claude_api, run_openai_api, run_agy and the defaults without re-reading .env
 ENV_FILE="$TMP_DIR/empty.env"
 : > "$ENV_FILE"
 # shellcheck disable=SC1091
 source "$AGENT_DIR/review-agent.sh"
 unset ENV_FILE
-# Where the agent reads the API key; a new key is tested from a temporary copy first
+# Where the agent reads the API keys; new keys are tested from temporary copies first
 SAVED_API_KEY_FILE="$API_KEY_FILE"
+SAVED_OPENAI_KEY_FILE="$OPENAI_API_KEY_FILE"
 
-# The admins' method (backends), Claude models, effort and agy models are kept in the access
-# settings (the dashboard's settings page), so start from those. The ones picked below are saved
-# there too.
-IFS='|' read -r access_effort access_list access_backends access_agy <<< "$(access_models admin)"
+# The admins' method (backends), Claude models, effort, agy models and OpenAI-compatible models
+# are kept in the access settings (the dashboard's settings page), so start from those. The ones
+# picked below are saved there too.
+IFS='|' read -r access_effort access_list access_backends access_agy access_openai <<< "$(access_models admin)"
 if [ -n "$access_list" ]; then
   CLAUDE_MODELS="$access_list" CLAUDE_API_MODELS="$access_list"
   [ -n "$access_effort" ] && CLAUDE_EFFORT="$access_effort"
 fi
 [ -n "$access_backends" ] && AI_BACKENDS="$access_backends"
 [ -n "$access_agy" ] && AGY_MODELS="$access_agy"
+[ -n "$access_openai" ] && OPENAI_MODELS="$access_openai"
 
 # ------------------------------------------------------------------------------
 # 3. Choose the backends
@@ -142,18 +147,22 @@ cat <<EOF
   3) Claude Code CLI, then the Claude API when the CLI fails
   4) Claude API, then the Claude Code CLI when the API fails
   5) Antigravity CLI (agy)
-  6) Keep the current setting
+  6) OpenAI-compatible API (NVIDIA NIM, Gemini API, OpenRouter, Groq)
+  7) Antigravity CLI (agy), then OpenAI-compatible API when agy fails
+  8) Keep the current setting
 EOF
 while :; do
-  ask choice "Choose 1-6" 6
+  ask choice "Choose 1-8" 8
   case "$choice" in
     1) backends="claude-cli" ;;
     2) backends="claude-api" ;;
     3) backends="claude-cli claude-api" ;;
     4) backends="claude-api claude-cli" ;;
     5) backends="agy" ;;
-    6) backends="$AI_BACKENDS" ;;
-    *) warn "Pick a number from 1 to 6"; continue ;;
+    6) backends="openai-api" ;;
+    7) backends="agy openai-api" ;;
+    8) backends="$AI_BACKENDS" ;;
+    *) warn "Pick a number from 1 to 8"; continue ;;
   esac
   break
 done
@@ -222,6 +231,35 @@ list_models() {
       fi
       ;;
     agy) agy models 2>/dev/null | grep $'\t' ;;
+    openai-api)
+      local key code
+      key=$(openai_api_key)
+      if [ -n "$key" ]; then
+        code=$(curl -sS --max-time 20 -o "$TMP_DIR/openai_models.json" -w '%{http_code}' \
+          "${OPENAI_BASE_URL%/}/models" \
+          -H @<(printf 'Authorization: Bearer %s\n' "$key"))
+      else
+        code=0
+      fi
+      if [ "$code" = 200 ] && jq -e '.data | length > 0' "$TMP_DIR/openai_models.json" >/dev/null 2>&1; then
+        # Prioritize coding/reasoning models and cap at 35 lines so large catalogs stay readable
+        jq -r '.data[]?.id | select(. != null) | "\(.)\t\(.)"' "$TMP_DIR/openai_models.json" |
+          sort -u | awk '
+            /(qwen|deepseek|coder|nemotron|llama-3\.3|llama-3\.1-405b|gemini|claude|gpt)/ { p[++np] = $0; next }
+            { o[++no] = $0 }
+            END {
+              n = 0
+              for (i = 1; i <= np && n < 35; i++) { print p[i]; n++ }
+              for (i = 1; i <= no && n < 35; i++) { print o[i]; n++ }
+            }'
+      else
+        printf '%s\t%s\n' \
+          "qwen/qwen3-coder-480b-a35b-instruct" "Qwen3 Coder 480B (NVIDIA NIM)" \
+          "deepseek-ai/deepseek-r1" "DeepSeek R1 (NVIDIA NIM)" \
+          "nvidia/llama-3.1-nemotron-ultra-253b-v1" "Nemotron Ultra 253B (NVIDIA NIM)" \
+          "meta/llama-3.3-70b-instruct" "Llama 3.3 70B (NVIDIA NIM)"
+      fi
+      ;;
   esac
 }
 
@@ -365,10 +403,41 @@ configure_agy() {
   test_models agy "$AGY_MODELS"
 }
 
+configure_openai_api() {
+  heading "OpenAI-compatible API (NVIDIA NIM, Gemini API, OpenRouter, Groq)"
+  local base_url new_key current prompt="API key (input hidden)"
+  ask base_url "Base URL" "${OPENAI_BASE_URL:-https://integrate.api.nvidia.com/v1}"
+  OPENAI_BASE_URL="${base_url%/}"
+  PENDING[OPENAI_BASE_URL]="$OPENAI_BASE_URL"
+
+  current=$(openai_api_key)
+  if [ -n "$current" ]; then
+    prompt="API key, or Enter to keep the current one (ending ${current: -4})"
+  fi
+  ask_secret new_key "$prompt"
+  if [ -n "$new_key" ]; then
+    if [[ "$new_key" =~ [[:space:]] ]]; then
+      fail "API keys cannot contain spaces or newlines"
+      return 1
+    fi
+    save_api_key "$new_key" "$TMP_DIR/openai-key.json" || { fail "Couldn't write the key to $TMP_DIR"; return 1; }
+    OPENAI_API_KEY_FILE="$TMP_DIR/openai-key.json"
+    NEW_OPENAI_KEY="$new_key"
+  elif [ -z "$current" ]; then
+    fail "An API key is required for $OPENAI_BASE_URL"
+    return 1
+  fi
+
+  note "Tip: you can type any model ID directly even if it isn't shown in the shortened list below."
+  pick_models OPENAI_MODELS openai-api
+  PENDING[OPENAI_MODELS]="$OPENAI_MODELS"
+  test_models openai-api "$OPENAI_MODELS"
+}
+
 declare -a RESULTS=()
 for backend in $backends; do
   case "$backend" in
-    claude-cli|claude-api|agy) ;;
+    claude-cli|claude-api|agy|openai-api) ;;
     *) warn "Unknown backend '$backend', skipping"; continue ;;
   esac
   while :; do
@@ -391,7 +460,7 @@ heading "Summary"
 printf '  Backends, in order: %s\n' "$backends"
 for line in "${RESULTS[@]}"; do printf '  %s\n' "$line"; done
 [[ " $backends " == *" claude-"* ]] &&
-  note "Claude effort: $CLAUDE_EFFORT. In a comment, an admin can add --method <cli|api|agy>, --model <name> and --effort <level> for one reply."
+  note "Claude effort: $CLAUDE_EFFORT. In a comment, an admin can add --method <cli|api|agy|openai>, --model <name> and --effort <level> for one reply."
 for key in "${!PENDING[@]}"; do
   case "$key" in
     *TOKEN*|*KEY*) printf '  %s%s%s = (hidden, ending %s)\n' "$DIM" "$key" "$RST" "${PENDING[$key]: -4}" ;;
@@ -400,6 +469,8 @@ for key in "${!PENDING[@]}"; do
 done
 [ -n "$NEW_API_KEY" ] &&
   printf '  %sClaude API key%s = (hidden, ending %s), saved in %s\n' "$DIM" "$RST" "${NEW_API_KEY: -4}" "$SAVED_API_KEY_FILE"
+[ -n "$NEW_OPENAI_KEY" ] &&
+  printf '  %sOpenAI-compatible API key%s = (hidden, ending %s), saved in %s\n' "$DIM" "$RST" "${NEW_OPENAI_KEY: -4}" "$SAVED_OPENAI_KEY_FILE"
 
 while :; do
   ask answer "Type done to save and redeploy, or q to quit without saving" done
@@ -440,12 +511,20 @@ if [ -n "$NEW_API_KEY" ]; then
     fail "Couldn't save the Claude API key in $SAVED_API_KEY_FILE"
   fi
 fi
+if [ -n "$NEW_OPENAI_KEY" ]; then
+  if save_api_key "$NEW_OPENAI_KEY" "$SAVED_OPENAI_KEY_FILE"; then
+    ok "Saved the OpenAI-compatible API key in $SAVED_OPENAI_KEY_FILE (mode 600)"
+    grep -q '^OPENAI_API_KEY=' "$AGENT_ENV" && unset_env OPENAI_API_KEY && note "Removed the old OPENAI_API_KEY from .env"
+  else
+    fail "Couldn't save the OpenAI-compatible API key in $SAVED_OPENAI_KEY_FILE"
+  fi
+fi
 chmod 600 "$AGENT_ENV"
 ok "Saved .env (previous version in .env.bak)"
 
-# The admins' backends, their models from the first Claude backend, and agy's models when agy was
-# set up, go to the access settings, which the agent reads them from. The agent writes the settings
-# on its first start, from .env.
+# The admins' backends, their models from the first Claude backend, and agy / OpenAI-compatible
+# models when those were set up, go to the access settings, which the agent reads them from. The
+# agent writes the settings on its first start, from .env.
 admin_models=""
 for backend in $backends; do
   case "$backend" in
@@ -454,11 +533,13 @@ for backend in $backends; do
   esac
 done
 if [ -s "$ACCESS_FILE" ]; then
-  jq --arg m "$admin_models" --arg e "$CLAUDE_EFFORT" --arg b "$backends" --arg a "${PENDING[AGY_MODELS]:-}" '
+  jq --arg m "$admin_models" --arg e "$CLAUDE_EFFORT" --arg b "$backends" \
+    --arg a "${PENDING[AGY_MODELS]:-}" --arg o "${PENDING[OPENAI_MODELS]:-}" '
     def words: split(" ") | map(select(. != ""));
     .models.admin.backends = ($b | words) |
     if $m != "" then .models.admin += {models: ($m | words), effort: $e} else . end |
-    if $a != "" then .models.admin.agy_models = ($a | words) else . end' \
+    if $a != "" then .models.admin.agy_models = ($a | words) else . end |
+    if $o != "" then .models.admin.openai_models = ($o | words) else . end' \
     "$ACCESS_FILE" > "$ACCESS_FILE.tmp" && mv "$ACCESS_FILE.tmp" "$ACCESS_FILE" &&
     ok "Saved the admins' method${admin_models:+ and models} to the access settings"
 fi

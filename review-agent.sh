@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # GitHub Automated Code Review & Assistant Agent
-# Uses Claude (Claude Code CLI or the Claude API) or Antigravity CLI (agy) to
+# Uses Claude (Claude Code CLI or the Claude API), Antigravity CLI (agy), or an
+# OpenAI-compatible API (NVIDIA NIM, Gemini API, OpenRouter, Groq, etc.) to
 # review code and assist when the bot is mentioned. Run ./setup.sh to configure.
 # ==============================================================================
 
@@ -68,9 +69,10 @@ ACCESS_FILE="${ACCESS_FILE:-$DATA_DIR/access.json}"
 # folder. It is read for every request, so a new key applies from the next reply, and it wins over
 # ANTHROPIC_API_KEY in .env.
 API_KEY_FILE="${API_KEY_FILE:-$DATA_DIR/secrets/anthropic-api-key.json}"
-# Only run_claude_api uses the key, so it isn't passed on to anything the agent runs (git, gh, the
-# CLIs and the commands they run)
-export -n ANTHROPIC_API_KEY
+OPENAI_API_KEY_FILE="${OPENAI_API_KEY_FILE:-$DATA_DIR/secrets/openai-api-key.json}"
+# Only run_claude_api / run_openai_api use these keys, so they aren't passed on to anything the
+# agent runs (git, gh, the CLIs and the commands they run)
+export -n ANTHROPIC_API_KEY OPENAI_API_KEY
 # One line per review a contributor was queued for, to enforce the daily limit
 CONTRIBUTOR_LOG="${CONTRIBUTOR_LOG:-$DATA_DIR/contributor_reviews.log}"
 POLL_INTERVAL="${POLL_INTERVAL:-15}"
@@ -79,6 +81,10 @@ POLL_INTERVAL="${POLL_INTERVAL:-15}"
 # the default branch for an issue) for the CLI backends to work in. Clones are kept in REPOS_DIR.
 PR_CHECKOUT="${PR_CHECKOUT:-true}"
 REPOS_DIR="${REPOS_DIR:-$DATA_DIR/repos}"
+# Strip giant auto-generated lockfiles from inline PR diffs so they don't exhaust DIFF_MAX_BYTES
+# or Linux's 128 KiB CLI argument limit for agy
+DIFF_EXCLUDE_LOCKFILES="${DIFF_EXCLUDE_LOCKFILES:-true}"
+DIFF_MAX_BYTES="${DIFF_MAX_BYTES:-90000}"
 
 # Activity record for the dashboard: one folder per reply under $DASHBOARD_DIR/runs, holding the
 # prompt, each attempt's events (thinking summaries, tool calls and their output) and the reply.
@@ -89,10 +95,11 @@ RUNS_KEEP_DAYS="${RUNS_KEEP_DAYS:-7}"
 
 # Execution tuning
 # Backends ("methods" on the settings page) tried in order: claude-cli (Claude Code CLI),
-# claude-api (Claude API) and agy (Antigravity CLI). Each backend tries its models in order before
-# the next backend is used. The access settings set the backends for admins and for contributors,
-# and this list is used only when they don't. An admin can pick the backend for one reply with
-# "--method <cli|api|agy>" in the comment.
+# claude-api (Claude API), agy (Antigravity CLI) and openai-api (OpenAI-compatible API such as
+# NVIDIA NIM). Each backend tries its models in order before the next backend is used. The access
+# settings set the backends for admins and for contributors, and this list is used only when they
+# don't. An admin can pick the backend for one reply with "--method <cli|api|agy|openai>" in the
+# comment.
 AI_BACKENDS="${AI_BACKENDS:-claude-cli claude-api}"
 
 # The PR's or issue's earlier discussion (description, commits, reviews and comments) goes into
@@ -117,6 +124,14 @@ CLAUDE_DENIED_TOOLS="Bash(nix:*) Bash(nix-shell:*) Bash(nix-build:*) Bash(nix-en
 # prompt (comment and PR diff) only
 CLAUDE_API_MODELS="${CLAUDE_API_MODELS:-$CLAUDE_MODELS}"
 CLAUDE_API_MAX_TOKENS="${CLAUDE_API_MAX_TOKENS:-64000}"
+
+# OpenAI-compatible API (NVIDIA NIM, Google AI Studio OpenAI endpoint, OpenRouter, Groq, etc.):
+# uses the key from OPENAI_API_KEY_FILE (or OPENAI_API_KEY in .env) and answers from the prompt
+OPENAI_BASE_URL="${OPENAI_BASE_URL:-https://integrate.api.nvidia.com/v1}"
+OPENAI_MODELS="${OPENAI_MODELS:-qwen/qwen3-coder-480b-a35b-instruct deepseek-ai/deepseek-r1}"
+OPENAI_MAX_TOKENS="${OPENAI_MAX_TOKENS:-16384}"
+OPENAI_TIMEOUT="${OPENAI_TIMEOUT:-600}"
+OPENAI_MAX_PROMPT_CHARS="${OPENAI_MAX_PROMPT_CHARS:-100000}"
 
 AGY_TIMEOUT="${AGY_TIMEOUT:-15m0s}"
 AGY_FLAGS="${AGY_FLAGS:---dangerously-skip-permissions}"
@@ -194,11 +209,11 @@ access_role() {
     else "none" end' "$ACCESS_FILE" 2>/dev/null || echo none
 }
 
-# access_models ROLE: "EFFORT|MODEL MODEL...|BACKEND BACKEND...|AGY_MODEL AGY_MODEL..." for ROLE,
-# each part empty when it isn't set
+# access_models ROLE: "EFFORT|MODEL MODEL...|BACKEND BACKEND...|AGY_MODEL...|OPENAI_MODEL..." for
+# ROLE, each part empty when it isn't set
 access_models() {
   jq -r --arg r "$1" '.models[$r] // {} |
-    "\(.effort // "")|\(.models // [] | join(" "))|\(.backends // [] | join(" "))|\(.agy_models // [] | join(" "))"' "$ACCESS_FILE" 2>/dev/null
+    "\(.effort // "")|\(.models // [] | join(" "))|\(.backends // [] | join(" "))|\(.agy_models // [] | join(" "))|\(.openai_models // [] | join(" "))"' "$ACCESS_FILE" 2>/dev/null
 }
 
 # access_admins: every admin as "@a, @b", ADMIN_USER first
@@ -259,6 +274,7 @@ resolve_method() {
     cli|claude-cli|claude-code) echo "claude-cli" ;;
     api|claude-api) echo "claude-api" ;;
     agy|antigravity) echo "agy" ;;
+    openai|openai-api|nvidia|nim) echo "openai-api" ;;
   esac
 }
 
@@ -376,6 +392,11 @@ remove_checkout() {
 redact() {
   sed -u -E \
     -e 's/sk-ant-[A-Za-z0-9_-]{8,}/sk-ant-[redacted]/g' \
+    -e 's/nvapi-[A-Za-z0-9_-]{8,}/nvapi-[redacted]/g' \
+    -e 's/sk-or-v1-[A-Za-z0-9_-]{8,}/sk-or-v1-[redacted]/g' \
+    -e 's/gsk_[A-Za-z0-9_-]{8,}/gsk_[redacted]/g' \
+    -e 's/AIza[A-Za-z0-9_-]{20,}/AIza[redacted]/g' \
+    -e 's/sk-(proj-)?[A-Za-z0-9_-]{20,}/sk-[redacted]/g' \
     -e 's/(gh[pousr]_)[A-Za-z0-9]{20,}/\1[redacted]/g' \
     -e 's/github_pat_[A-Za-z0-9_]{20,}/github_pat_[redacted]/g'
 }
@@ -620,6 +641,140 @@ run_claude_api() {
   rm -f "$events_file"
 }
 
+# filter_diff: remove noisy lockfile hunks when DIFF_EXCLUDE_LOCKFILES=true so real code diffs fit
+# inside DIFF_MAX_BYTES and Linux's 128 KiB CLI argument limit for agy
+filter_diff() {
+  if [ "${DIFF_EXCLUDE_LOCKFILES:-true}" != "true" ]; then
+    cat
+    return
+  fi
+  awk '
+    function is_lock(path,    base) {
+      base = path
+      sub(/^.*\//, "", base)
+      return (base == "package-lock.json" || base == "npm-shrinkwrap.json" ||
+              base == "pnpm-lock.yaml" || base == "yarn.lock" ||
+              base == "bun.lock" || base == "bun.lockb" ||
+              base == "Cargo.lock" || base == "poetry.lock" ||
+              base == "uv.lock" || base == "Pipfile.lock" ||
+              base == "Gemfile.lock" || base == "composer.lock" ||
+              base == "go.sum" || base == "Podfile.lock" ||
+              base == "pubspec.lock")
+    }
+    /^diff --git / {
+      path = $NF
+      sub(/^b\//, "", path)
+      if (is_lock(path)) {
+        skip = 1
+        print $0
+        print "[Lockfile diff omitted: " path "]"
+        next
+      }
+      skip = 0
+    }
+    !skip { print }
+  '
+}
+
+# openai_api_key: print the OpenAI-compatible API key, from OPENAI_API_KEY_FILE or OPENAI_API_KEY
+openai_api_key() {
+  local key=""
+  [ -r "$OPENAI_API_KEY_FILE" ] && key=$(jq -r '.key // empty' "$OPENAI_API_KEY_FILE" 2>/dev/null)
+  printf '%s' "${key:-${OPENAI_API_KEY:-}}"
+}
+
+# strip_think: remove a leading <think>...</think> reasoning block emitted by open-weight models
+strip_think() {
+  perl -0777 -pe 's/\A\s*<think>.*?<\/think>\s*//s'
+}
+
+# run_openai_api MODEL PROMPT_FILE [HEADERS_FILE]: call an OpenAI-compatible /chat/completions
+# endpoint (NVIDIA NIM, Gemini OpenAI endpoint, OpenRouter, Groq, etc.) with streaming SSE.
+# Returns 75 on HTTP 429 so the caller marks the attempt as quota-limited.
+run_openai_api() {
+  local model="$1" prompt_file="$2" headers_file="${3:-/dev/null}" api_key
+  api_key=$(openai_api_key)
+  if [ -z "$api_key" ]; then
+    echo "OpenAI-compatible API: no API key. Add one on the dashboard's Settings page, or with ./setup.sh" >&2
+    return 1
+  fi
+
+  local prompt send_prompt_file
+  prompt=$(cat "$prompt_file")
+  send_prompt_file=$(mktemp /tmp/openai_prompt.XXXXXX)
+  if [ "${#prompt}" -gt "$OPENAI_MAX_PROMPT_CHARS" ]; then
+    local head_len=$((OPENAI_MAX_PROMPT_CHARS * 58 / 100))
+    local tail_len=$((OPENAI_MAX_PROMPT_CHARS * 40 / 100))
+    printf '%s\n\n[... part of the prompt was cut here to fit OPENAI_MAX_PROMPT_CHARS ...]\n\n%s\n' \
+      "${prompt:0:head_len}" "${prompt: -tail_len}" > "$send_prompt_file"
+  else
+    printf '%s\n' "$prompt" > "$send_prompt_file"
+  fi
+
+  local resp_file events_file http_code url
+  resp_file=$(mktemp /tmp/openai_api_resp.XXXXXX)
+  events_file=$(mktemp /tmp/openai_api_events.XXXXXX)
+  url="${OPENAI_BASE_URL%/}/chat/completions"
+
+  http_code=$(jq -n --arg model "$model" --rawfile prompt "$send_prompt_file" \
+      --argjson max_tokens "$OPENAI_MAX_TOKENS" '{
+        model: $model,
+        max_tokens: $max_tokens,
+        stream: true,
+        messages: [{role: "user", content: $prompt}]
+      }' |
+    curl -sS -N --max-time "$OPENAI_TIMEOUT" -o "$resp_file" -D "$headers_file" -w '%{http_code}' \
+      "$url" \
+      -H "content-type: application/json" \
+      -H @<(printf 'Authorization: Bearer %s\n' "$api_key") \
+      --data-binary @-)
+  rm -f "$send_prompt_file"
+
+  if [ "$http_code" != "200" ]; then
+    local err_msg
+    err_msg=$(jq -r '.error.message // .detail // .message // empty' "$resp_file" 2>/dev/null)
+    echo "OpenAI-compatible API: HTTP $http_code${err_msg:+ $err_msg}" >&2
+    jq -cRs --arg status "$http_code" '{type: "http_error", status: $status, body: .}' "$resp_file" |
+      redact >> "${RUN_ATTEMPT_FILE:-/dev/null}"
+    rm -f "$resp_file" "$events_file"
+    [ "$http_code" = "429" ] && return 75
+    return 1
+  fi
+
+  sed -n 's/^data: //p' "$resp_file" | grep -v '^\[DONE\]$' > "$events_file"
+  rm -f "$resp_file"
+  redact < "$events_file" >> "${RUN_ATTEMPT_FILE:-/dev/null}"
+
+  local stream_error finish_reason reply_text
+  stream_error=$(jq -r 'select(.error != null) | (.error.message // (.error | tostring))' "$events_file" 2>/dev/null | head -n 1)
+  if [ -n "$stream_error" ]; then
+    echo "OpenAI-compatible API: $stream_error" >&2
+    rm -f "$events_file"
+    return 1
+  fi
+  finish_reason=$(jq -r '.choices[0].finish_reason // empty' "$events_file" 2>/dev/null | grep . | tail -n 1)
+  jq -rs --arg stop "${finish_reason:-none}" '
+    (map(select(.model != null))[0].model // "unknown") as $m |
+    (map(select(.usage != null)) | last | .usage) as $u |
+    "OpenAI-compatible API: served by \($m)" +
+    (if $u then ", \($u.prompt_tokens // 0) input + \($u.completion_tokens // 0) output tokens" else "" end) +
+    ", finish_reason \($stop)"' "$events_file" >&2 2>/dev/null || true
+
+  if [ "$finish_reason" = "length" ]; then
+    echo "OpenAI-compatible API: response cut off (finish_reason: length)" >&2
+    rm -f "$events_file"
+    return 1
+  fi
+
+  reply_text=$(jq -rj '.choices[0].delta.content // empty' "$events_file" 2>/dev/null | strip_think)
+  rm -f "$events_file"
+  if [ -z "$reply_text" ]; then
+    echo "OpenAI-compatible API: empty response (finish_reason: ${finish_reason:-none})" >&2
+    return 1
+  fi
+  printf '%s\n' "$reply_text"
+}
+
 # ------------------------------------------------------------------------------
 # Queue: mentions are answered one at a time, oldest first. QUEUE holds the
 # comment IDs in order and the Q_* arrays hold each one's details. The reply
@@ -808,13 +963,13 @@ answer_comment() {
   # "--model <name>" (each tried before the configured ones) and "--effort <level>". All three
   # are removed from the prompt.
   local req_model="" req_method="" CLAUDE_EFFORT="$CLAUDE_EFFORT" role_effort="" role_models="" role_backends=""
-  local role_agy_models="" REVIEW_ONLY=false backends
-  IFS='|' read -r role_effort role_models role_backends role_agy_models <<< "$(access_models "$role")"
+  local role_agy_models="" role_openai_models="" REVIEW_ONLY=false backends
+  IFS='|' read -r role_effort role_models role_backends role_agy_models role_openai_models <<< "$(access_models "$role")"
   [ -n "$role_effort" ] && CLAUDE_EFFORT="$role_effort"
   backends="${role_backends:-$AI_BACKENDS}"
   [ "$role" = contributor ] && REVIEW_ONLY=true
   if [ "$role" = admin ]; then
-    local model_re='--model[=[:space:]]+([A-Za-z0-9._-]+)' effort_re='--effort[=[:space:]]+(low|medium|high|xhigh|max)'
+    local model_re='--model[=[:space:]]+([A-Za-z0-9._:/-]+)' effort_re='--effort[=[:space:]]+(low|medium|high|xhigh|max)'
     local method_re='--method[=[:space:]]+([A-Za-z-]+)'
     if [[ "$prompt_body" =~ $model_re ]]; then
       req_model=$(resolve_model "${BASH_REMATCH[1]}")
@@ -832,7 +987,7 @@ answer_comment() {
       for b in $backends; do [ "$b" != "$req_method" ] && requested_first+=" $b"; done
       backends="$requested_first"
     fi
-    prompt_body=$(sed -E 's/--(model|effort|method)[= ]+[A-Za-z0-9._-]+//g' <<< "$prompt_body")
+    prompt_body=$(sed -E 's/--(model|effort|method)[= ]+[A-Za-z0-9._:/-]+//g' <<< "$prompt_body")
     log "Backends for this reply: $backends; model: ${req_model:-configured default}, effort: $CLAUDE_EFFORT"
   fi
 
@@ -844,12 +999,14 @@ answer_comment() {
   # 6. Check if this is a PR or Issue, and fetch diff if available
   local truncated_diff=""
   local item_type="Issue"
+  local raw_diff_file="/tmp/item_${item_num}_raw_diff.txt"
   local diff_file="/tmp/item_${item_num}_diff.txt"
-  if gh pr diff "$item_num" -R "$repo" > "$diff_file" 2>/dev/null && [ -s "$diff_file" ]; then
+  if gh pr diff "$item_num" -R "$repo" > "$raw_diff_file" 2>/dev/null && [ -s "$raw_diff_file" ]; then
+    filter_diff < "$raw_diff_file" > "$diff_file"
     local diff_size
     diff_size=$(wc -c < "$diff_file")
-    if [ "$diff_size" -gt 90000 ]; then
-      truncated_diff="$(head -c 90000 "$diff_file")"$'\n\n[Diff truncated: exceeded 90KB limit for review prompt]'
+    if [ "$diff_size" -gt "$DIFF_MAX_BYTES" ]; then
+      truncated_diff="$(head -c "$DIFF_MAX_BYTES" "$diff_file")"$'\n\n[Diff truncated: exceeded DIFF_MAX_BYTES limit for review prompt]'
     else
       truncated_diff=$(cat "$diff_file")
     fi
@@ -857,7 +1014,7 @@ answer_comment() {
   elif gh pr view "$item_num" -R "$repo" --json number >/dev/null 2>&1; then
     item_type="Pull Request"
   fi
-  rm -f "$diff_file"
+  rm -f "$raw_diff_file" "$diff_file"
 
   # 6b. CI results, which the reply relies on instead of building or testing locally
   local ci_note=""
@@ -1004,12 +1161,16 @@ PROMPT_EOF
         fi
         models="${role_agy_models:-$AGY_MODELS}"
         ;;
+      openai-api) models="${role_openai_models:-$OPENAI_MODELS}" ;;
       *) log "Unknown backend '$backend'; skipping"; continue ;;
     esac
     # A model the admin asked for goes first, with the configured models kept as fallbacks. It
-    # applies to the Claude backends, and to agy only with "--method agy", since agy's model names
-    # are different.
-    if [ -n "$req_model" ] && { [ "$backend" != "agy" ] || [ "$req_method" = "agy" ]; }; then
+    # applies to the Claude backends, and to agy / openai-api only with matching "--method", since
+    # their model names are different.
+    if [ -n "$req_model" ] && {
+      { [ "$backend" != "agy" ] && [ "$backend" != "openai-api" ]; } ||
+      [ "$req_method" = "$backend" ];
+    }; then
       local requested_first="$req_model"
       for m in $models; do [ "$m" != "$req_model" ] && requested_first+=" $m"; done
       models="$requested_first"
@@ -1024,9 +1185,10 @@ PROMPT_EOF
         RUN_ATTEMPT_FILE="$RUN_DIR/attempt-$attempt.jsonl"
         : > "$RUN_ATTEMPT_FILE"
       fi
-      # agy's effort is part of its model's name (gemini-4-hydrogen-high), so its attempts have none
+      # agy's effort is part of its model's name (gemini-4-hydrogen-high), and openai-api does not
+      # take a Claude effort level
       run_update '.attempts += [{n: ($n | tonumber), backend: $b, model: $m, effort: $e, file: $f, started_at: $t, status: "running"}]' \
-        --arg n "$attempt" --arg b "$backend" --arg m "$model" --arg e "$([ "$backend" = agy ] || echo "$CLAUDE_EFFORT")" \
+        --arg n "$attempt" --arg b "$backend" --arg m "$model" --arg e "$([ "$backend" = agy ] || [ "$backend" = openai-api ] || echo "$CLAUDE_EFFORT")" \
         --arg f "${RUN_ATTEMPT_FILE##*/}" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
       # Stream live to terminal, log file, and capture into temp_output
@@ -1065,8 +1227,13 @@ PROMPT_EOF
         break 2
       fi
 
-      log "$backend model $model failed (exit: $ai_exit); trying the next model"
-      attempt_done failed "$ai_exit"
+      if [ "$ai_exit" -eq 75 ]; then
+        log "$backend model $model hit a rate/quota limit (exit: $ai_exit); trying the next model"
+        attempt_done quota "$ai_exit"
+      else
+        log "$backend model $model failed (exit: $ai_exit); trying the next model"
+        attempt_done failed "$ai_exit"
+      fi
       ai_reply=""
     done
   done

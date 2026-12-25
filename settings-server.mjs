@@ -10,7 +10,9 @@
 //                       written to API_KEY_FILE (data/secrets/anthropic-api-key.json), mode 600 in
 //                       a mode 700 folder. The agent reads it for every reply, so no restart.
 //   DELETE /api/api-key remove the saved key (ANTHROPIC_API_KEY in .env is used again, if set)
-// No answer ever contains the key: only where it came from and its last four characters.
+//   PUT /api/openai-key save the OpenAI-compatible API key (NVIDIA NIM, Gemini API, etc.): {key}
+//   DELETE /api/openai-key remove the saved OpenAI-compatible key (OPENAI_API_KEY in .env is used)
+// No answer ever contains any key: only where it came from and its last four characters.
 // Run with node (no dependencies). It listens on 127.0.0.1 only.
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
@@ -24,17 +26,19 @@ const MAX_BODY = 64 * 1024;
 
 const USER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
 const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}\/(?!\.\.?$)[A-Za-z0-9._-]{1,100}$/;
-const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
+const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 // The methods a reply can be written with. agy can't be limited to reading files, so it never
 // answers a contributor.
-const BACKENDS = ["claude-cli", "claude-api", "agy"];
-const CONTRIBUTOR_BACKENDS = ["claude-cli", "claude-api"];
+const BACKENDS = ["claude-cli", "claude-api", "agy", "openai-api"];
+const CONTRIBUTOR_BACKENDS = ["claude-cli", "claude-api", "openai-api"];
 // Anthropic API keys look like sk-ant-api03-...; the exact form is left to Anthropic's check
 const API_KEY_RE = /^sk-ant-[A-Za-z0-9_-]{20,300}$/;
 const ANTHROPIC_VERSION = "2026-10-21";
-// agy's models when AGY_MODELS isn't in .env, as in review-agent.sh
+// Defaults when not in .env, as in review-agent.sh
 const DEFAULT_AGY_MODELS = "gemini-4-hydrogen-high gemini-4-hydrogen-medium";
+const DEFAULT_OPENAI_MODELS = "qwen/qwen3-coder-480b-a35b-instruct deepseek-ai/deepseek-r1";
+const DEFAULT_OPENAI_BASE_URL = "https://integrate.api.nvidia.com/v1";
 // How long the list from `agy models` is kept, and how long a failure to get it is
 const AGY_LIST_TTL = 10 * 60 * 1000;
 const AGY_LIST_RETRY = 60 * 1000;
@@ -51,10 +55,11 @@ async function agentEnv() {
     // No .env: the defaults below
   }
   for (const line of text.split("\n")) {
-    const match = /^\s*(?:export\s+)?(BOT_USER|ADMIN_USER|AI_BACKENDS|AGY_MODELS|DATA_DIR|ACCESS_FILE|API_KEY_FILE|ANTHROPIC_API_KEY)=(.*)$/.exec(line);
+    const match = /^\s*(?:export\s+)?(BOT_USER|ADMIN_USER|AI_BACKENDS|AGY_MODELS|OPENAI_MODELS|OPENAI_BASE_URL|DATA_DIR|ACCESS_FILE|API_KEY_FILE|ANTHROPIC_API_KEY|OPENAI_API_KEY_FILE|OPENAI_API_KEY)=(.*)$/.exec(line);
     if (!match) continue;
     const value = match[2].trim().replace(/^"(.*)"$/, "$1").replace(/^'(.*)'$/, "$1");
     if (match[1] === "ANTHROPIC_API_KEY") env.envKey = value === "" ? null : value.includes("$") ? "" : value.slice(-4);
+    else if (match[1] === "OPENAI_API_KEY") env.envOpenaiKey = value === "" ? null : value.includes("$") ? "" : value.slice(-4);
     else if (!value.includes("$")) env[match[1]] = value;
   }
   // Relative paths are relative to the agent's directory, its working directory
@@ -64,10 +69,14 @@ async function agentEnv() {
     owner: env.ADMIN_USER || "",
     backends: (env.AI_BACKENDS || "claude-cli claude-api").split(/\s+/).filter(Boolean),
     agyModels: (env.AGY_MODELS || DEFAULT_AGY_MODELS).split(/\s+/).filter(Boolean),
-    // The last four characters of ANTHROPIC_API_KEY in .env, "" if they can't be known, or null
+    openaiModels: (env.OPENAI_MODELS || DEFAULT_OPENAI_MODELS).split(/\s+/).filter(Boolean),
+    openaiBaseUrl: (env.OPENAI_BASE_URL || DEFAULT_OPENAI_BASE_URL).replace(/\/+$/, ""),
+    // The last four characters of API keys in .env, "" if they can't be known, or null
     envKey: env.envKey ?? null,
+    envOpenaiKey: env.envOpenaiKey ?? null,
     accessFile: resolve(AGENT_DIR, env.ACCESS_FILE || join(dataDir, "access.json")),
     apiKeyFile: resolve(AGENT_DIR, env.API_KEY_FILE || join(dataDir, "secrets", "anthropic-api-key.json")),
+    openaiKeyFile: resolve(AGENT_DIR, env.OPENAI_API_KEY_FILE || join(dataDir, "secrets", "openai-api-key.json")),
   };
 }
 
@@ -149,6 +158,15 @@ function models(entry, role) {
     }
     result.agy_models = agy;
   }
+  // OpenAI-compatible API models (NVIDIA NIM, Gemini API, OpenRouter, Groq, etc.), for either role
+  if (entry.openai_models !== undefined) {
+    const openai = Array.isArray(entry.openai_models) ? [...new Set(entry.openai_models.map(String))] : [];
+    if (openai.length < 1 || openai.length > 5) throw new BadRequest("openai-api needs a model, and at most 4 fallbacks");
+    for (const model of openai) {
+      if (!MODEL_RE.test(model)) throw new BadRequest(`"${model}" isn't a model ID`);
+    }
+    result.openai_models = openai;
+  }
   return result;
 }
 
@@ -198,16 +216,49 @@ async function readApiKey(file) {
 }
 
 // What the page shows about the key: where the agent gets it from, and its last four characters
-async function apiKeyInfo(env) {
-  const saved = await readApiKey(env.apiKeyFile);
+async function apiKeyInfo(file, envHint) {
+  const saved = await readApiKey(file);
   if (saved) {
-    return { source: "settings", hint: saved.key.slice(-4), saved_at: saved.saved_at || null, saved_by: saved.saved_by || null, env_key: env.envKey !== null };
+    return { source: "settings", hint: saved.key.slice(-4), saved_at: saved.saved_at || null, saved_by: saved.saved_by || null, env_key: envHint !== null };
   }
-  if (env.envKey !== null) return { source: "env", hint: env.envKey, env_key: true };
+  if (envHint !== null) return { source: "env", hint: envHint, env_key: true };
   return { source: null, env_key: false };
 }
 
-const scrubKeys = (text) => String(text).replace(/sk-ant-[A-Za-z0-9_-]+/g, "sk-ant-[redacted]");
+const scrubKeys = (text) => String(text)
+  .replace(/sk-ant-[A-Za-z0-9_-]+/g, "sk-ant-[redacted]")
+  .replace(/nvapi-[A-Za-z0-9_-]+/g, "nvapi-[redacted]")
+  .replace(/sk-or-v1-[A-Za-z0-9_-]+/g, "sk-or-v1-[redacted]")
+  .replace(/gsk_[A-Za-z0-9_-]+/g, "gsk_[redacted]")
+  .replace(/AIza[A-Za-z0-9_-]+/g, "AIza[redacted]")
+  .replace(/sk-(?:proj-)?[A-Za-z0-9_-]{20,}/g, "sk-[redacted]");
+
+// Check an OpenAI-compatible API key against GET <baseUrl>/models. 401/403 rejects the key.
+// Providers that omit /models (HTTP 404/405) are allowed with a saved key rather than blocked.
+async function checkOpenaiKey(key, baseUrl) {
+  let response;
+  try {
+    response = await fetch(`${baseUrl.replace(/\/+$/, "")}/models`, {
+      headers: { Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(20000),
+    });
+  } catch (error) {
+    const why = error.name === "TimeoutError" ? "no answer in 20 seconds" : error.cause?.code || error.message;
+    throw new UpstreamError(`The provider couldn't be reached to check the key (${scrubKeys(why)}). It wasn't saved; try again.`);
+  }
+  if (response.ok || response.status === 404 || response.status === 405) return;
+  let message = "";
+  try {
+    const data = await response.json();
+    message = data?.error?.message || data?.detail || data?.message || "";
+  } catch {
+    // Not JSON
+  }
+  const detail = message ? `: ${scrubKeys(message).slice(0, 200)}` : "";
+  if (response.status === 401) throw new BadRequest(`The provider rejected this key (HTTP 401${detail}). It wasn't saved.`);
+  if (response.status === 403) throw new BadRequest(`This key isn't allowed to use the API (HTTP 403${detail}). It wasn't saved.`);
+  throw new UpstreamError(`The provider couldn't check the key (HTTP ${response.status}${detail}). It wasn't saved; try again.`);
+}
 
 // Ask Anthropic whether the key works, with a request that costs nothing (listing the models).
 // Throws a BadRequest saying why not.
@@ -311,13 +362,35 @@ async function handleApiKey(req, res, env) {
     const user = remoteUser(req);
     await saveApiKey(env.apiKeyFile, { key, saved_at: new Date().toISOString(), saved_by: user });
     console.log(`Claude API key saved by ${user || "unknown"}, after Anthropic accepted it`);
-    return send(res, 200, { api_key: await apiKeyInfo(env) });
+    return send(res, 200, { api_key: await apiKeyInfo(env.apiKeyFile, env.envKey) });
   }
   if (req.method === "DELETE") {
     if (!sameOrigin(req)) return send(res, 403, { error: "The key can only be removed from the dashboard" });
     await rm(env.apiKeyFile, { force: true });
     console.log(`Claude API key removed by ${remoteUser(req) || "unknown"}`);
-    return send(res, 200, { api_key: await apiKeyInfo(env) });
+    return send(res, 200, { api_key: await apiKeyInfo(env.apiKeyFile, env.envKey) });
+  }
+  res.setHeader("allow", "PUT, DELETE");
+  return send(res, 405, { error: "Use PUT or DELETE" });
+}
+
+async function handleOpenaiKey(req, res, env) {
+  if (req.method === "PUT") {
+    const body = await jsonBody(req);
+    const key = typeof body?.key === "string" ? body.key.trim() : "";
+    if (!key) throw new BadRequest("Paste the key first");
+    if (/\s/.test(key) || key.length > 500) throw new BadRequest("That doesn't look like a valid API key");
+    await checkOpenaiKey(key, env.openaiBaseUrl);
+    const user = remoteUser(req);
+    await saveApiKey(env.openaiKeyFile, { key, saved_at: new Date().toISOString(), saved_by: user });
+    console.log(`OpenAI-compatible API key saved by ${user || "unknown"}`);
+    return send(res, 200, { openai_api_key: await apiKeyInfo(env.openaiKeyFile, env.envOpenaiKey) });
+  }
+  if (req.method === "DELETE") {
+    if (!sameOrigin(req)) return send(res, 403, { error: "The key can only be removed from the dashboard" });
+    await rm(env.openaiKeyFile, { force: true });
+    console.log(`OpenAI-compatible API key removed by ${remoteUser(req) || "unknown"}`);
+    return send(res, 200, { openai_api_key: await apiKeyInfo(env.openaiKeyFile, env.envOpenaiKey) });
   }
   res.setHeader("allow", "PUT, DELETE");
   return send(res, 405, { error: "Use PUT or DELETE" });
@@ -325,16 +398,20 @@ async function handleApiKey(req, res, env) {
 
 async function handle(req, res) {
   const path = new URL(req.url, "http://localhost").pathname;
-  if (path !== "/api/settings" && path !== "/api/api-key") return send(res, 404, { error: "Not found" });
+  if (path !== "/api/settings" && path !== "/api/api-key" && path !== "/api/openai-key") return send(res, 404, { error: "Not found" });
   const env = await agentEnv();
   if (path === "/api/api-key") return handleApiKey(req, res, env);
+  if (path === "/api/openai-key") return handleOpenaiKey(req, res, env);
   const info = {
     bot: env.bot,
     owner: env.owner,
     backends: env.backends,
     agy_models: env.agyModels,
     agy_available: await agyAvailable(),
-    api_key: await apiKeyInfo(env),
+    openai_models: env.openaiModels,
+    openai_base_url: env.openaiBaseUrl,
+    api_key: await apiKeyInfo(env.apiKeyFile, env.envKey),
+    openai_api_key: await apiKeyInfo(env.openaiKeyFile, env.envOpenaiKey),
   };
 
   if (req.method === "GET") {

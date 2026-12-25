@@ -469,6 +469,59 @@ function renderApiAttempt(events) {
   return items;
 }
 
+// OpenAI-compatible API (NVIDIA NIM, Gemini OpenAI endpoint, OpenRouter, Groq, etc.): SSE chunks
+function renderOpenAiAttempt(events) {
+  let model = "";
+  let reasoning = "";
+  let text = "";
+  let finishReason = "";
+  let usage = null;
+  const items = [];
+  for (const event of events) {
+    if (event.type === "http_error") {
+      let message = event.body;
+      try {
+        const parsed = JSON.parse(event.body);
+        message = parsed.error?.message || parsed.detail || parsed.message || event.body;
+      } catch {
+        // Not JSON; show as is
+      }
+      items.push(item("error", `HTTP ${event.status}`, message));
+      continue;
+    }
+    if (event.error) {
+      items.push(item("error", "Error", event.error?.message || String(event.error)));
+      continue;
+    }
+    if (event.model && !model) model = event.model;
+    if (event.usage) usage = event.usage;
+    const choice = event.choices?.[0];
+    if (!choice) continue;
+    const delta = choice.delta || {};
+    if (delta.reasoning_content) reasoning += delta.reasoning_content;
+    else if (delta.reasoning) reasoning += delta.reasoning;
+    if (delta.content) text += delta.content;
+    if (choice.finish_reason) finishReason = choice.finish_reason;
+  }
+  const thinkMatch = /^\s*<think>([\s\S]*?)<\/think>\s*/.exec(text);
+  if (thinkMatch) {
+    reasoning = reasoning ? `${reasoning}\n${thinkMatch[1]}` : thinkMatch[1];
+    text = text.slice(thinkMatch[0].length);
+  }
+  if (model) items.unshift(item("session", "Started", model));
+  if (reasoning.trim()) items.push(item("thinking", "Thinking", thinkingBody(reasoning)));
+  if (text.trim()) items.push(item("text", "Response", markdown(text)));
+  if (finishReason || usage) {
+    const facts = [
+      finishReason ? `Stopped: ${finishReason}` : "",
+      usage?.prompt_tokens ? `${formatNumber(usage.prompt_tokens)} input tokens` : "",
+      usage?.completion_tokens ? `${formatNumber(usage.completion_tokens)} output tokens` : "",
+    ].filter(Boolean);
+    items.push(item(finishReason === "stop" || !finishReason ? "result" : "error", "Result", facts.join(" · ")));
+  }
+  return items;
+}
+
 async function renderAttempt(run, attempt) {
   let body;
   try {
@@ -478,7 +531,9 @@ async function renderAttempt(run, attempt) {
     } else if (attempt.backend === "agy") body = renderAgyAttempt(text, run);
     else {
       const events = parseJsonLines(text);
-      body = attempt.backend === "claude-cli" ? renderCliAttempt(events, run) : renderApiAttempt(events);
+      if (attempt.backend === "claude-cli") body = renderCliAttempt(events, run);
+      else if (attempt.backend === "openai-api") body = renderOpenAiAttempt(events);
+      else body = renderApiAttempt(events);
     }
   } catch (error) {
     body = [item("error", "Missing", `The log for this attempt couldn't be loaded (${error.message}).`)];
