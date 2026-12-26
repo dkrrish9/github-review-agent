@@ -160,6 +160,7 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospac
 .status-failed, .status-post_failed, .attempt-failed, .attempt-quota { background: var(--bad-bg); color: var(--bad); }
 .status-running, .attempt-running { background: var(--run-bg); color: var(--run); }
 .status-queued { background: var(--selected); color: var(--accent); }
+.backend-chain { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
 
 .detail {
   min-width: 0;
@@ -244,7 +245,11 @@ details[open] > summary { margin-bottom: 8px; }
 .event-label { font-size: 12px; font-weight: 600; color: var(--muted); padding-top: 1px; word-break: break-word; }
 .event-body { min-width: 0; }
 .event-thinking .event-label, .thinking-text { color: var(--thinking); }
-.thinking-text { white-space: pre-wrap; font-style: italic; }
+.thinking-text { font-style: italic; }
+.thinking-text p { margin: 0 0 8px; }
+.thinking-text p:last-child { margin-bottom: 0; }
+.thinking-text strong { font-style: normal; font-weight: 600; }
+.thinking-text code { font-style: normal; }
 .event-tool .event-label { color: var(--accent); }
 .event-error .event-label { color: var(--bad); }
 .event-result .event-label { color: var(--ok); }
@@ -439,9 +444,12 @@ pre.output.error { color: var(--bad); }
 }
 .model-row + .model-row { border-top: 1px solid var(--border); padding-top: 12px; }
 .model-role { align-self: center; grid-row: span 2; }
-/* Rows with agy and/or openai-api among their methods add extra lines for their models */
+/* Rows with agy and/or OpenAI-compatible providers among their methods add extra lines for their models */
 .model-row.rows-3 .model-role { grid-row: span 3; }
 .model-row.rows-4 .model-role { grid-row: span 4; }
+.model-row.rows-5 .model-role { grid-row: span 5; }
+.model-row.rows-6 .model-role { grid-row: span 6; }
+.model-row.rows-7 .model-role { grid-row: span 7; }
 .model-field.new-line { grid-column-start: 2; }
 .model-field { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .model-field select, .model-field input[type="text"] { width: 100%; }

@@ -7,7 +7,7 @@
 //   runs/<id>/reply.md         the comment that was posted
 "use strict";
 
-const POLL_MS = 4000;
+const POLL_MS = 2500;
 const OUTPUT_PREVIEW_CHARS = 3000;
 const STATUS_LABELS = {
   queued: "Queued",
@@ -86,6 +86,22 @@ function timeAgo(iso) {
   if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
   if (seconds < 86400) return `${Math.floor(seconds / 3600)} h ago`;
   return `${Math.floor(seconds / 86400)} d ago`;
+}
+
+function liveDuration(start, end, prefix = "", suffix = "") {
+  if (!start) return "";
+  if (end) return `${prefix}${formatDuration(between(start, end))}${suffix}`;
+  return el("span", {
+    "data-live-since": start,
+    "data-live-prefix": prefix,
+    "data-live-suffix": suffix,
+    text: `${prefix}${formatDuration(between(start, null))}${suffix}`,
+  });
+}
+
+function liveAgo(iso) {
+  if (!iso) return "";
+  return el("span", { "data-ago-since": iso, text: timeAgo(iso) });
 }
 
 function formatTime(iso) {
@@ -190,9 +206,9 @@ function renderList() {
             { class: "run-meta muted" },
             `@${run.author}`,
             run.role === "contributor" ? " (contributor)" : "",
-            run.status === "queued"
-              ? ` · queued ${timeAgo(run.queued_at)} · ${placeText(queued.indexOf(run) + 1)}`
-              : ` · ${timeAgo(run.started_at)}`,
+            ...(run.status === "queued"
+              ? [" · queued ", liveAgo(run.queued_at), ` · ${placeText(queued.indexOf(run) + 1)}`]
+              : [" · ", liveAgo(run.started_at)]),
             model ? ` · ${modelName(model)}` : "",
             run.finished_at ? ` · ${formatDuration(between(run.started_at, run.finished_at))}` : ""
           )
@@ -261,9 +277,14 @@ function resultFacts(result) {
 }
 
 function thinkingBody(text) {
-  return text && text.trim()
-    ? el("div", { class: "thinking-text", text: text.trim() })
-    : el("span", { class: "muted", text: "(no summary)" });
+  if (!text || !text.trim()) return el("span", { class: "muted", text: "(no summary)" });
+  const node = el("div", { class: "thinking-text md" });
+  node.innerHTML = DOMPurify.sanitize(marked.parse(text.trim(), { gfm: true, breaks: true }));
+  for (const link of node.querySelectorAll("a")) {
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+  }
+  return node;
 }
 
 // Claude Code CLI: the stream-json event log
@@ -500,14 +521,16 @@ function renderOpenAiAttempt(events) {
     const delta = choice.delta || {};
     if (delta.reasoning_content) reasoning += delta.reasoning_content;
     else if (delta.reasoning) reasoning += delta.reasoning;
-    if (delta.content) text += delta.content;
+    if (delta.content) {
+      if (delta.extra_content?.google?.thought) reasoning += delta.content.replace(/<\/?thought>/g, "");
+      else text += delta.content;
+    }
     if (choice.finish_reason) finishReason = choice.finish_reason;
   }
-  const thinkMatch = /^\s*<think>([\s\S]*?)<\/think>\s*/.exec(text);
-  if (thinkMatch) {
-    reasoning = reasoning ? `${reasoning}\n${thinkMatch[1]}` : thinkMatch[1];
-    text = text.slice(thinkMatch[0].length);
-  }
+  text = text.replace(/<(?:think|thought)>([\s\S]*?)(?:<\/(?:think|thought)>|$)/g, (_, chunk) => {
+    if (chunk.trim()) reasoning = reasoning ? `${reasoning}\n\n${chunk.trim()}` : chunk.trim();
+    return "";
+  });
   if (model) items.unshift(item("session", "Started", model));
   if (reasoning.trim()) items.push(item("thinking", "Thinking", thinkingBody(reasoning)));
   if (text.trim()) items.push(item("text", "Response", markdown(text)));
@@ -532,7 +555,7 @@ async function renderAttempt(run, attempt) {
     else {
       const events = parseJsonLines(text);
       if (attempt.backend === "claude-cli") body = renderCliAttempt(events, run);
-      else if (attempt.backend === "openai-api") body = renderOpenAiAttempt(events);
+      else if (["openai-api", "gemini-api", "nvidia-api", "openrouter-api"].includes(attempt.backend)) body = renderOpenAiAttempt(events);
       else body = renderApiAttempt(events);
     }
   } catch (error) {
@@ -545,8 +568,36 @@ async function renderAttempt(run, attempt) {
     el("h3", {},
       `Attempt ${attempt.n}: ${attempt.backend}, ${modelName(attempt.model)}`,
       el("span", { class: `badge attempt-${attempt.status}`, text: label }),
-      el("span", { class: "muted small", text: ` ${attempt.effort ? `effort ${attempt.effort} · ` : ""}${formatDuration(between(attempt.started_at, attempt.finished_at))}` })),
+      el("span", { class: "muted small" },
+        liveDuration(attempt.started_at, attempt.finished_at, attempt.effort ? ` effort ${attempt.effort} · ` : " ", ""))),
     el("ol", { class: "timeline" }, body));
+}
+
+function renderBackendsChain(run) {
+  const list = (run.backends || "").split(/\s+/).filter(Boolean);
+  if (!list.length) return "";
+  const attempts = run.attempts || [];
+  const children = [];
+  list.forEach((b, idx) => {
+    if (idx > 0) children.push(el("span", { class: "muted small", text: "→" }));
+    let cls = "badge";
+    let label = b;
+    if (run.status === "running" && run.active_backend === b) {
+      cls = "badge attempt-running";
+      label = `${b} · active`;
+    } else if (run.answered_by?.backend === b) {
+      cls = "badge attempt-ok";
+      label = `${b} · answered`;
+    } else if (attempts.some((a) => a.backend === b && a.status === "quota")) {
+      cls = "badge attempt-quota";
+      label = `${b} · quota`;
+    } else if (attempts.some((a) => a.backend === b && a.status === "failed")) {
+      cls = "badge attempt-failed";
+      label = `${b} · failed`;
+    }
+    children.push(el("span", { class: cls, text: label }));
+  });
+  return el("span", { class: "backend-chain" }, children);
 }
 
 // ---------------------------------------------------------------------------
@@ -632,14 +683,14 @@ async function renderDetail(force = false) {
     fact("Waited in queue", run.started_at && waited >= WAIT_SHOWN_MS ? formatDuration(waited) : ""),
     fact("Asked as", ROLE_LABELS[run.role] || ""),
     fact("Type", run.type),
-    fact("Answered by", run.answered_by ? `${modelName(run.answered_by.model)} (${run.answered_by.backend})` : ""),
+    fact("Answered by", run.answered_by ? `${modelName(run.answered_by.model)}${run.answered_by.effort ? `, effort ${run.answered_by.effort}` : ""} (${run.answered_by.backend})` : ""),
     fact("Requested method", run.requested_method),
     fact("Requested model", run.requested_model ? modelName(run.requested_model) : ""),
     fact("Effort", run.effort),
-    fact("Backends", run.backends),
+    fact("Backends", renderBackendsChain(run)),
     fact("CI", run.ci),
     fact("Checkout", run.checkout ? `commit ${run.checkout}` : ""),
-    fact("Duration", run.started_at ? formatDuration(between(run.started_at, run.finished_at)) + (run.finished_at ? "" : " so far") : ""));
+    fact("Duration", run.started_at ? liveDuration(run.started_at, run.finished_at, "", run.finished_at ? "" : " so far") : ""));
 
   const attempts = await Promise.all((run.attempts || []).map((attempt) => renderAttempt(run, attempt)));
 
@@ -697,9 +748,9 @@ async function poll() {
   if (state.polling) return;
   state.polling = true;
   try {
-    await loadIndex();
+    const changed = await loadIndex();
     const selected = state.runs.find((run) => run.id === state.selectedId);
-    if (selected && (selected.status === "running" || selected.status === "queued" || state.detailKey === "")) await renderDetail();
+    if (selected && (changed || selected.status === "running" || selected.status === "queued" || state.detailKey === "")) await renderDetail();
   } finally {
     state.polling = false;
   }
@@ -716,5 +767,19 @@ $("jump").addEventListener("click", () => {
   $("jump").hidden = true;
 });
 
+function tickLiveTimers() {
+  for (const node of document.querySelectorAll("[data-live-since]")) {
+    const since = node.getAttribute("data-live-since");
+    const prefix = node.getAttribute("data-live-prefix") || "";
+    const suffix = node.getAttribute("data-live-suffix") || "";
+    node.textContent = `${prefix}${formatDuration(between(since, null))}${suffix}`;
+  }
+  for (const node of document.querySelectorAll("[data-ago-since]")) {
+    const since = node.getAttribute("data-ago-since");
+    if (since) node.textContent = timeAgo(since);
+  }
+}
+
 loadIndex().then(selectFromHash);
 setInterval(poll, POLL_MS);
+setInterval(tickLiveTimers, 1000);

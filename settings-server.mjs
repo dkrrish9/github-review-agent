@@ -30,15 +30,21 @@ const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 // The methods a reply can be written with. agy can't be limited to reading files, so it never
 // answers a contributor.
-const BACKENDS = ["claude-cli", "claude-api", "agy", "openai-api"];
-const CONTRIBUTOR_BACKENDS = ["claude-cli", "claude-api", "openai-api"];
+const BACKENDS = ["claude-cli", "claude-api", "agy", "gemini-api", "nvidia-api", "openrouter-api", "openai-api"];
+const CONTRIBUTOR_BACKENDS = ["claude-cli", "claude-api", "gemini-api", "nvidia-api", "openrouter-api", "openai-api"];
 // Anthropic API keys look like sk-ant-api03-...; the exact form is left to Anthropic's check
 const API_KEY_RE = /^sk-ant-[A-Za-z0-9_-]{20,300}$/;
 const ANTHROPIC_VERSION = "2026-10-21";
 // Defaults when not in .env, as in review-agent.sh
 const DEFAULT_AGY_MODELS = "gemini-4-hydrogen-high gemini-4-hydrogen-medium";
-const DEFAULT_OPENAI_MODELS = "qwen/qwen3-coder-480b-a35b-instruct deepseek-ai/deepseek-r1";
-const DEFAULT_OPENAI_BASE_URL = "https://integrate.api.nvidia.com/v1";
+const DEFAULT_GEMINI_MODELS = "gemini-4-hydrogen gemini-3.8-flash";
+const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
+const DEFAULT_NVIDIA_MODELS = "nvidia/nemotron-3.5-super-vl-120b-a12b nvidia/nemotron-3-nano-omni-30b-a3b-reasoning";
+const DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1";
+const DEFAULT_OPENROUTER_MODELS = "nvidia/nemotron-3.5-super-vl:free nvidia/nemotron-3.5-lightning:free openrouter/free";
+const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+const DEFAULT_OPENAI_MODELS = DEFAULT_NVIDIA_MODELS;
+const DEFAULT_OPENAI_BASE_URL = DEFAULT_NVIDIA_BASE_URL;
 // How long the list from `agy models` is kept, and how long a failure to get it is
 const AGY_LIST_TTL = 10 * 60 * 1000;
 const AGY_LIST_RETRY = 60 * 1000;
@@ -55,10 +61,13 @@ async function agentEnv() {
     // No .env: the defaults below
   }
   for (const line of text.split("\n")) {
-    const match = /^\s*(?:export\s+)?(BOT_USER|ADMIN_USER|AI_BACKENDS|AGY_MODELS|OPENAI_MODELS|OPENAI_BASE_URL|DATA_DIR|ACCESS_FILE|API_KEY_FILE|ANTHROPIC_API_KEY|OPENAI_API_KEY_FILE|OPENAI_API_KEY)=(.*)$/.exec(line);
+    const match = /^\s*(?:export\s+)?(BOT_USER|ADMIN_USER|AI_BACKENDS|AGY_MODELS|GEMINI_MODELS|GEMINI_BASE_URL|NVIDIA_MODELS|NVIDIA_BASE_URL|OPENROUTER_MODELS|OPENROUTER_BASE_URL|OPENAI_MODELS|OPENAI_BASE_URL|DATA_DIR|ACCESS_FILE|API_KEY_FILE|ANTHROPIC_API_KEY|GEMINI_API_KEY_FILE|GEMINI_API_KEY|NVIDIA_API_KEY_FILE|NVIDIA_API_KEY|OPENROUTER_API_KEY_FILE|OPENROUTER_API_KEY|OPENAI_API_KEY_FILE|OPENAI_API_KEY)=(.*)$/.exec(line);
     if (!match) continue;
     const value = match[2].trim().replace(/^"(.*)"$/, "$1").replace(/^'(.*)'$/, "$1");
     if (match[1] === "ANTHROPIC_API_KEY") env.envKey = value === "" ? null : value.includes("$") ? "" : value.slice(-4);
+    else if (match[1] === "GEMINI_API_KEY") env.envGeminiKey = value === "" ? null : value.includes("$") ? "" : value.slice(-4);
+    else if (match[1] === "NVIDIA_API_KEY") env.envNvidiaKey = value === "" ? null : value.includes("$") ? "" : value.slice(-4);
+    else if (match[1] === "OPENROUTER_API_KEY") env.envOpenrouterKey = value === "" ? null : value.includes("$") ? "" : value.slice(-4);
     else if (match[1] === "OPENAI_API_KEY") env.envOpenaiKey = value === "" ? null : value.includes("$") ? "" : value.slice(-4);
     else if (!value.includes("$")) env[match[1]] = value;
   }
@@ -69,13 +78,25 @@ async function agentEnv() {
     owner: env.ADMIN_USER || "",
     backends: (env.AI_BACKENDS || "claude-cli claude-api").split(/\s+/).filter(Boolean),
     agyModels: (env.AGY_MODELS || DEFAULT_AGY_MODELS).split(/\s+/).filter(Boolean),
+    geminiModels: (env.GEMINI_MODELS || DEFAULT_GEMINI_MODELS).split(/\s+/).filter(Boolean),
+    geminiBaseUrl: (env.GEMINI_BASE_URL || DEFAULT_GEMINI_BASE_URL).replace(/\/+$/, ""),
+    nvidiaModels: (env.NVIDIA_MODELS || DEFAULT_NVIDIA_MODELS).split(/\s+/).filter(Boolean),
+    nvidiaBaseUrl: (env.NVIDIA_BASE_URL || DEFAULT_NVIDIA_BASE_URL).replace(/\/+$/, ""),
+    openrouterModels: (env.OPENROUTER_MODELS || DEFAULT_OPENROUTER_MODELS).split(/\s+/).filter(Boolean),
+    openrouterBaseUrl: (env.OPENROUTER_BASE_URL || DEFAULT_OPENROUTER_BASE_URL).replace(/\/+$/, ""),
     openaiModels: (env.OPENAI_MODELS || DEFAULT_OPENAI_MODELS).split(/\s+/).filter(Boolean),
     openaiBaseUrl: (env.OPENAI_BASE_URL || DEFAULT_OPENAI_BASE_URL).replace(/\/+$/, ""),
     // The last four characters of API keys in .env, "" if they can't be known, or null
     envKey: env.envKey ?? null,
+    envGeminiKey: env.envGeminiKey ?? null,
+    envNvidiaKey: env.envNvidiaKey ?? null,
+    envOpenrouterKey: env.envOpenrouterKey ?? null,
     envOpenaiKey: env.envOpenaiKey ?? null,
     accessFile: resolve(AGENT_DIR, env.ACCESS_FILE || join(dataDir, "access.json")),
     apiKeyFile: resolve(AGENT_DIR, env.API_KEY_FILE || join(dataDir, "secrets", "anthropic-api-key.json")),
+    geminiKeyFile: resolve(AGENT_DIR, env.GEMINI_API_KEY_FILE || join(dataDir, "secrets", "gemini-api-key.json")),
+    nvidiaKeyFile: resolve(AGENT_DIR, env.NVIDIA_API_KEY_FILE || join(dataDir, "secrets", "nvidia-api-key.json")),
+    openrouterKeyFile: resolve(AGENT_DIR, env.OPENROUTER_API_KEY_FILE || join(dataDir, "secrets", "openrouter-api-key.json")),
     openaiKeyFile: resolve(AGENT_DIR, env.OPENAI_API_KEY_FILE || join(dataDir, "secrets", "openai-api-key.json")),
   };
 }
@@ -158,14 +179,16 @@ function models(entry, role) {
     }
     result.agy_models = agy;
   }
-  // OpenAI-compatible API models (NVIDIA NIM, Gemini API, OpenRouter, Groq, etc.), for either role
-  if (entry.openai_models !== undefined) {
-    const openai = Array.isArray(entry.openai_models) ? [...new Set(entry.openai_models.map(String))] : [];
-    if (openai.length < 1 || openai.length > 5) throw new BadRequest("openai-api needs a model, and at most 4 fallbacks");
-    for (const model of openai) {
-      if (!MODEL_RE.test(model)) throw new BadRequest(`"${model}" isn't a model ID`);
+  // OpenAI-compatible provider models, for either role
+  for (const field of ["gemini_models", "nvidia_models", "openrouter_models", "openai_models"]) {
+    if (entry[field] !== undefined) {
+      const list = Array.isArray(entry[field]) ? [...new Set(entry[field].map(String))] : [];
+      if (list.length < 1 || list.length > 5) throw new BadRequest(`${field} needs a model, and at most 4 fallbacks`);
+      for (const model of list) {
+        if (!MODEL_RE.test(model)) throw new BadRequest(`"${model}" isn't a model ID`);
+      }
+      result[field] = list;
     }
-    result.openai_models = openai;
   }
   return result;
 }
@@ -374,23 +397,30 @@ async function handleApiKey(req, res, env) {
   return send(res, 405, { error: "Use PUT or DELETE" });
 }
 
-async function handleOpenaiKey(req, res, env) {
+const COMPAT_KEY_ROUTES = {
+  "/api/gemini-key": { label: "Gemini API", field: "gemini_api_key", fileKey: "geminiKeyFile", envKey: "envGeminiKey", urlKey: "geminiBaseUrl" },
+  "/api/nvidia-key": { label: "NVIDIA NIM", field: "nvidia_api_key", fileKey: "nvidiaKeyFile", envKey: "envNvidiaKey", urlKey: "nvidiaBaseUrl" },
+  "/api/openrouter-key": { label: "OpenRouter", field: "openrouter_api_key", fileKey: "openrouterKeyFile", envKey: "envOpenrouterKey", urlKey: "openrouterBaseUrl" },
+  "/api/openai-key": { label: "OpenAI-compatible API", field: "openai_api_key", fileKey: "openaiKeyFile", envKey: "envOpenaiKey", urlKey: "openaiBaseUrl" },
+};
+
+async function handleCompatKey(req, res, env, route) {
   if (req.method === "PUT") {
     const body = await jsonBody(req);
     const key = typeof body?.key === "string" ? body.key.trim() : "";
     if (!key) throw new BadRequest("Paste the key first");
     if (/\s/.test(key) || key.length > 500) throw new BadRequest("That doesn't look like a valid API key");
-    await checkOpenaiKey(key, env.openaiBaseUrl);
+    await checkOpenaiKey(key, env[route.urlKey]);
     const user = remoteUser(req);
-    await saveApiKey(env.openaiKeyFile, { key, saved_at: new Date().toISOString(), saved_by: user });
-    console.log(`OpenAI-compatible API key saved by ${user || "unknown"}`);
-    return send(res, 200, { openai_api_key: await apiKeyInfo(env.openaiKeyFile, env.envOpenaiKey) });
+    await saveApiKey(env[route.fileKey], { key, saved_at: new Date().toISOString(), saved_by: user });
+    console.log(`${route.label} key saved by ${user || "unknown"}`);
+    return send(res, 200, { [route.field]: await apiKeyInfo(env[route.fileKey], env[route.envKey]) });
   }
   if (req.method === "DELETE") {
     if (!sameOrigin(req)) return send(res, 403, { error: "The key can only be removed from the dashboard" });
-    await rm(env.openaiKeyFile, { force: true });
-    console.log(`OpenAI-compatible API key removed by ${remoteUser(req) || "unknown"}`);
-    return send(res, 200, { openai_api_key: await apiKeyInfo(env.openaiKeyFile, env.envOpenaiKey) });
+    await rm(env[route.fileKey], { force: true });
+    console.log(`${route.label} key removed by ${remoteUser(req) || "unknown"}`);
+    return send(res, 200, { [route.field]: await apiKeyInfo(env[route.fileKey], env[route.envKey]) });
   }
   res.setHeader("allow", "PUT, DELETE");
   return send(res, 405, { error: "Use PUT or DELETE" });
@@ -398,19 +428,28 @@ async function handleOpenaiKey(req, res, env) {
 
 async function handle(req, res) {
   const path = new URL(req.url, "http://localhost").pathname;
-  if (path !== "/api/settings" && path !== "/api/api-key" && path !== "/api/openai-key") return send(res, 404, { error: "Not found" });
+  if (path !== "/api/settings" && path !== "/api/api-key" && !COMPAT_KEY_ROUTES[path]) return send(res, 404, { error: "Not found" });
   const env = await agentEnv();
   if (path === "/api/api-key") return handleApiKey(req, res, env);
-  if (path === "/api/openai-key") return handleOpenaiKey(req, res, env);
+  if (COMPAT_KEY_ROUTES[path]) return handleCompatKey(req, res, env, COMPAT_KEY_ROUTES[path]);
   const info = {
     bot: env.bot,
     owner: env.owner,
     backends: env.backends,
     agy_models: env.agyModels,
     agy_available: await agyAvailable(),
+    gemini_models: env.geminiModels,
+    gemini_base_url: env.geminiBaseUrl,
+    nvidia_models: env.nvidiaModels,
+    nvidia_base_url: env.nvidiaBaseUrl,
+    openrouter_models: env.openrouterModels,
+    openrouter_base_url: env.openrouterBaseUrl,
     openai_models: env.openaiModels,
     openai_base_url: env.openaiBaseUrl,
     api_key: await apiKeyInfo(env.apiKeyFile, env.envKey),
+    gemini_api_key: await apiKeyInfo(env.geminiKeyFile, env.envGeminiKey),
+    nvidia_api_key: await apiKeyInfo(env.nvidiaKeyFile, env.envNvidiaKey),
+    openrouter_api_key: await apiKeyInfo(env.openrouterKeyFile, env.envOpenrouterKey),
     openai_api_key: await apiKeyInfo(env.openaiKeyFile, env.envOpenaiKey),
   };
 

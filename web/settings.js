@@ -24,11 +24,14 @@ const METHODS = [
   ["claude-cli", "Claude Code CLI"],
   ["claude-api", "Claude API (API key)"],
   ["agy", "Antigravity CLI (agy)"],
-  ["openai-api", "OpenAI-compatible API (NIM / Gemini / OpenRouter)"],
+  ["gemini-api", "Google Gemini API (AI Studio)"],
+  ["nvidia-api", "NVIDIA NIM"],
+  ["openrouter-api", "OpenRouter (:free)"],
+  ["openai-api", "OpenAI-compatible API (custom)"],
 ];
 const ROLE_METHODS = {
-  admin: ["claude-cli", "claude-api", "agy", "openai-api"],
-  contributor: ["claude-cli", "claude-api", "openai-api"],
+  admin: ["claude-cli", "claude-api", "agy", "gemini-api", "nvidia-api", "openrouter-api", "openai-api"],
+  contributor: ["claude-cli", "claude-api", "gemini-api", "nvidia-api", "openrouter-api", "openai-api"],
 };
 const USER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
 const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}\/(?!\.\.?$)[A-Za-z0-9._-]{1,100}$/;
@@ -117,8 +120,10 @@ function editable(settings, info = {}) {
       const agy = entry.agy_models?.length ? entry.agy_models : info.agy_models || [];
       if (agy.length) result.agy_models = [...agy];
     }
-    const openai = entry.openai_models?.length ? entry.openai_models : info.openai_models || [];
-    if (openai.length) result.openai_models = [...openai];
+    for (const field of ["gemini_models", "nvidia_models", "openrouter_models", "openai_models"]) {
+      const vals = entry[field]?.length ? entry[field] : info[field] || [];
+      if (vals.length) result[field] = [...vals];
+    }
     return result;
   };
   return {
@@ -385,31 +390,31 @@ function agyFields(entry, label) {
   ];
 }
 
-// OpenAI-compatible model ID and its fallback, for a row whose methods include openai-api
-function openaiFields(entry, label) {
-  const [model = "", fallback = ""] = entry.openai_models || [];
+// Model ID + fallback inputs for an OpenAI-compatible provider row
+function compatFields(entry, label, field, title, p1, p2) {
+  const [model = "", fallback = ""] = entry[field] || [];
   const update = (nextModel, nextFallback) => {
     const list = [nextModel.trim(), nextFallback.trim()].filter(Boolean);
-    entry.openai_models = [...new Set(list)];
+    entry[field] = [...new Set(list)];
     renderSaveBar();
   };
   return [
-    el("label", { class: "model-field new-line" }, el("span", { class: "muted small", text: "OpenAI/NIM model" }),
+    el("label", { class: "model-field new-line" }, el("span", { class: "muted small", text: `${title} model` }),
       el("input", {
         type: "text",
         value: model,
-        placeholder: "qwen/qwen3-coder-480b-a35b-instruct",
-        "aria-label": `${label}: OpenAI/NIM model`,
-        "data-focus": `${label}: OpenAI/NIM model`,
+        placeholder: p1,
+        "aria-label": `${label}: ${title} model`,
+        "data-focus": `${label}: ${title} model`,
         oninput: (event) => update(event.target.value, fallback),
       })),
-    el("label", { class: "model-field" }, el("span", { class: "muted small", text: "OpenAI/NIM fallback model" }),
+    el("label", { class: "model-field" }, el("span", { class: "muted small", text: `${title} fallback model` }),
       el("input", {
         type: "text",
         value: fallback,
-        placeholder: "deepseek-ai/deepseek-r1",
-        "aria-label": `${label}: OpenAI/NIM fallback model`,
-        "data-focus": `${label}: OpenAI/NIM fallback model`,
+        placeholder: p2,
+        "aria-label": `${label}: ${title} fallback model`,
+        "data-focus": `${label}: ${title} fallback model`,
         oninput: (event) => update(model, event.target.value),
       })),
   ];
@@ -418,25 +423,31 @@ function openaiFields(entry, label) {
 function modelRow(role, label, note) {
   const entry = state.settings.models[role];
   const [model = KNOWN_MODELS[1], fallback = ""] = entry.models;
-  const [method = "claude-cli", fallbackMethod = ""] = entry.backends;
+  const [method = "claude-cli", fallbackMethod = "", ...extraBackends] = entry.backends;
   const options = modelOptions();
   const methods = METHODS.filter(([id]) => ROLE_METHODS[role].includes(id));
   const usesAgy = role === "admin" && entry.backends.includes("agy");
+  const usesGemini = entry.backends.includes("gemini-api");
+  const usesNvidia = entry.backends.includes("nvidia-api");
+  const usesOpenrouter = entry.backends.includes("openrouter-api");
   const usesOpenai = entry.backends.includes("openai-api");
-  const extraRows = (usesAgy ? 1 : 0) + (usesOpenai ? 1 : 0);
+  const extraRows = (usesAgy ? 1 : 0) + (usesGemini ? 1 : 0) + (usesNvidia ? 1 : 0) + (usesOpenrouter ? 1 : 0) + (usesOpenai ? 1 : 0);
   const rowClass = extraRows ? `model-row rows-${2 + extraRows}` : "model-row";
   return el("div", { class: rowClass },
     el("div", { class: "model-role" }, el("strong", { text: label }), el("div", { class: "muted small" }, note)),
     el("label", { class: "model-field" }, el("span", { class: "muted small", text: "Method" }),
       select(`${label}: method`, methods, method, (value) => {
-        entry.backends = [value, ...(fallbackMethod && fallbackMethod !== value ? [fallbackMethod] : [])];
+        entry.backends = [...new Set([value, ...(fallbackMethod && fallbackMethod !== value ? [fallbackMethod] : []), ...extraBackends])];
         render();
       })),
     el("label", { class: "model-field" }, el("span", { class: "muted small", text: "Fallback method" }),
       select(`${label}: fallback method`, [["", "None"], ...methods.filter(([id]) => id !== method)], fallbackMethod, (value) => {
-        entry.backends = [method, ...(value ? [value] : [])];
+        entry.backends = [...new Set([method, ...(value ? [value] : []), ...extraBackends])];
         render();
       })),
+    extraBackends.length
+      ? el("div", { class: "model-field muted small" }, `Then: ${extraBackends.join(" → ")}`)
+      : null,
     el("label", { class: "model-field new-line" }, el("span", { class: "muted small", text: "Default model" }),
       select(`${label}: default model`, options.map((id) => [id, modelName(id)]), model, (value) => {
         entry.models = [value, ...(fallback && fallback !== value ? [fallback] : [])];
@@ -453,7 +464,10 @@ function modelRow(role, label, note) {
         render();
       })),
     usesAgy ? agyFields(entry, label) : null,
-    usesOpenai ? openaiFields(entry, label) : null);
+    usesGemini ? compatFields(entry, label, "gemini_models", "Gemini API", "gemini-4-hydrogen", "gemini-3.8-flash") : null,
+    usesNvidia ? compatFields(entry, label, "nvidia_models", "NVIDIA NIM", "nvidia/nemotron-3.5-super-vl-120b-a12b", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning") : null,
+    usesOpenrouter ? compatFields(entry, label, "openrouter_models", "OpenRouter", "openrouter/free", "") : null,
+    usesOpenai ? compatFields(entry, label, "openai_models", "OpenAI/Custom", "nvidia/nemotron-3.5-super-vl-120b-a12b", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning") : null);
 }
 
 function modelsCard() {
@@ -518,7 +532,7 @@ function commentOptionsCard() {
         `The Claude API instead of the CLI, with the admins' model (${model}). It answers from the diff and the discussion, and can't run commands or push.${noKey}`),
       example("review this PR --method api --model fable --effort high", `The Claude API with ${fable} at high effort`),
       agyExample ? example(`review this PR --method agy --model ${agyExample}`, `The Antigravity CLI with ${agyName(agyExample)}`) : null,
-      example("review this PR --method nvidia --model deepseek-ai/deepseek-r1", "The OpenAI-compatible API (NVIDIA NIM) with DeepSeek R1")),
+      example("review this PR --method nvidia --model nvidia/nemotron-3.5-super-vl-120b-a12b", "The OpenAI-compatible API (NVIDIA NIM) with Nemotron 3.5 Super 120B")),
     el("dl", { class: "options-ref" },
       el("dt", {}, code("--model")),
       el("dd", {}, list(Object.entries(MODEL_ALIASES).map(([alias, id]) => [alias, modelName(id)])), ", or a full model ID such as ", code(MODEL_ALIASES.sonnet),
@@ -527,7 +541,7 @@ function commentOptionsCard() {
       el("dt", {}, code("--effort")),
       el("dd", {}, list(EFFORTS.map((effort) => [effort]))),
       el("dt", {}, code("--method")),
-      el("dd", {}, list([["cli", "Claude Code CLI"], ["api", "Claude API"], ["agy", "Antigravity CLI"], ["openai", "OpenAI-compatible API (alias: nvidia / nim)"]]))));
+      el("dd", {}, list([["cli", "Claude Code CLI"], ["api", "Claude API"], ["agy", "Antigravity CLI"], ["gemini", "Gemini API"], ["nvidia", "NVIDIA NIM"], ["openrouter", "OpenRouter"], ["openai", "Custom OpenAI-compatible API"]]))));
 }
 
 // The Claude API key: where the agent gets it from, a field to save a new one, and a button to
