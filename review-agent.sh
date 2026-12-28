@@ -566,6 +566,171 @@ run_finish() {
 # returns non-zero on failure. Diagnostics go to stderr. When RUN_ATTEMPT_FILE is
 # set, the attempt's events are also written there for the dashboard.
 # ------------------------------------------------------------------------------
+# agy_stream_with_thinking: agy 1.6.x's stream-json output omits thinking summaries even with
+# --settings '{"showThinking":true}', but writes them live into its local SQLite trajectory DB at
+# ~/.gemini/antigravity-cli/conversations/<conversation_id>.db (steps table, step_type=15, protobuf
+# field 20 -> field 3). Poll that DB alongside stdout so the dashboard shows Thinking blocks live
+# across tool turns, without breaking agy if python3 or SQLite isn't available or if future agy
+# releases start emitting thinking_delta natively.
+agy_stream_with_thinking() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    cat
+    return
+  fi
+  python3 -u -c '
+import json, os, queue, re, sqlite3, sys, threading
+
+try:
+    sys.stdin.reconfigure(errors="replace")
+    sys.stdout.reconfigure(errors="replace")
+except Exception:
+    pass
+
+CID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+
+def read_varint(buf, pos):
+    res = shift = 0
+    n = len(buf)
+    while pos < n:
+        b = buf[pos]
+        pos += 1
+        res |= (b & 0x7f) << shift
+        if not (b & 0x80):
+            return res, pos
+        shift += 7
+    return res, pos
+
+def parse_fields(buf):
+    pos = 0
+    n = len(buf)
+    out = {}
+    while pos < n:
+        tag, pos = read_varint(buf, pos)
+        fn, wt = tag >> 3, tag & 7
+        if wt == 0:
+            v, pos = read_varint(buf, pos)
+            out.setdefault(fn, []).append(v)
+        elif wt == 2:
+            ln, pos = read_varint(buf, pos)
+            out.setdefault(fn, []).append(buf[pos:pos + ln])
+            pos += ln
+        elif wt == 1:
+            pos += 8
+        elif wt == 5:
+            pos += 4
+        else:
+            break
+    return out
+
+def extract_thinking(payload):
+    if not payload:
+        return ""
+    parts = []
+    for sub in parse_fields(payload).get(20, []):
+        if isinstance(sub, (bytes, bytearray)):
+            for raw in parse_fields(sub).get(3, []):
+                if isinstance(raw, (bytes, bytearray)):
+                    parts.append(raw.decode("utf-8", "replace"))
+    return "".join(parts)
+
+q = queue.Queue()
+def reader():
+    try:
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                break
+            q.put(line)
+    finally:
+        q.put(None)
+
+threading.Thread(target=reader, daemon=True).start()
+
+cid = None
+con = None
+emitted = {}
+native_seen = set()
+
+def set_cid(candidate):
+    global cid
+    if not cid and isinstance(candidate, str) and CID_RE.fullmatch(candidate):
+        cid = candidate
+
+def poll_db():
+    global con
+    if not cid:
+        return
+    try:
+        if con is None:
+            dbp = os.path.expanduser(f"~/.gemini/antigravity-cli/conversations/{cid}.db")
+            if not os.path.exists(dbp):
+                return
+            con = sqlite3.connect(dbp, timeout=0.2)
+        rows = con.execute("SELECT idx, step_payload FROM steps WHERE step_type = 15 ORDER BY idx").fetchall()
+        for idx, payload in rows:
+            if idx in native_seen:
+                continue
+            text = extract_thinking(payload)
+            if not text:
+                continue
+            prev = emitted.get(idx, "")
+            if text == prev:
+                continue
+            update = {
+                "conversation_id": cid,
+                "step_index": idx,
+                "state": "ACTIVE",
+                "step_type": "agent_response",
+            }
+            if text.startswith(prev):
+                update["thinking_delta"] = text[len(prev):]
+            else:
+                update["thinking_replace"] = text
+            emitted[idx] = text
+            sys.stdout.write(json.dumps({"event": "step_update", "step_update": update}, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    except Exception:
+        pass
+
+while True:
+    try:
+        item = q.get(timeout=0.35)
+    except queue.Empty:
+        poll_db()
+        continue
+    if item is None:
+        poll_db()
+        break
+    parsed = None
+    s = item.strip()
+    if s.startswith("{"):
+        try:
+            parsed = json.loads(s)
+        except Exception:
+            parsed = None
+    if isinstance(parsed, dict):
+        ev_type = parsed.get("event")
+        if ev_type == "init":
+            set_cid(parsed.get("conversation_id") or (parsed.get("init") or {}).get("conversation_id"))
+        elif ev_type == "step_update":
+            u = parsed.get("step_update") or {}
+            set_cid(u.get("conversation_id"))
+            if u.get("thinking_delta") or u.get("thinking") or u.get("thinking_replace"):
+                native_seen.add(u.get("step_index"))
+            poll_db()
+        elif ev_type == "result":
+            poll_db()
+    sys.stdout.write(item)
+    sys.stdout.flush()
+
+if con is not None:
+    try:
+        con.close()
+    except Exception:
+        pass
+'
+}
+
 run_agy() {
   local model="$1" prompt events rc result
   prompt=$(cat "$2")
@@ -577,12 +742,13 @@ run_agy() {
   fi
   # agy streams its steps as JSON lines (each tool call with its output, and the reply as it is
   # written), which go to the record as they arrive, so the dashboard shows the attempt while it
-  # runs. The reply is the response of the final "result" event, whose status says whether the
-  # turn worked. agy's own messages, such as an unknown model or a timeout, are lines that aren't
-  # JSON; they are kept in the record and go to the log.
+  # runs. agy_stream_with_thinking overlays live thinking summaries from agy's local trajectory DB.
+  # The reply is the response of the final "result" event, whose status says whether the turn
+  # worked. agy's own messages, such as an unknown model or a timeout, are lines that aren't JSON;
+  # they are kept in the record and go to the log.
   events=$(mktemp /tmp/agy_events.XXXXXX)
-  (cd "${CHECKOUT_DIR:-.}" && agy $AGY_FLAGS --model "$model" --print-timeout "$AGY_TIMEOUT" --output-format stream-json -p "$prompt" 2>&1) |
-    redact | tee -a "${RUN_ATTEMPT_FILE:-/dev/null}" > "$events"
+  (cd "${CHECKOUT_DIR:-.}" && agy $AGY_FLAGS --settings '{"showThinking":true}' --model "$model" --print-timeout "$AGY_TIMEOUT" --output-format stream-json -p "$prompt" 2>&1) |
+    agy_stream_with_thinking | redact | tee -a "${RUN_ATTEMPT_FILE:-/dev/null}" > "$events"
   rc=${PIPESTATUS[0]}
   jq -Rr '. as $line | try (fromjson | empty) catch $line' "$events" >&2
   result=$(jq -Rc '(try fromjson catch null) | objects | select(.event == "result") | .result' "$events" | tail -n 1)

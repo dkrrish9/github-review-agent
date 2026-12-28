@@ -366,7 +366,12 @@ function renderAgyAttempt(text, run) {
   let cwd = "";
   let raw = [];
   const flushRaw = () => {
-    if (raw.length) items.push(item("error", "agy", el("pre", { class: "output error", text: raw.join("\n") })));
+    if (!raw.length) return;
+    if (raw.every((line) => /^root agent idle; waiting up to /.test(line))) {
+      items.push(item("session", "Waiting", el("span", { class: "muted", text: raw.join("\n") })));
+    } else {
+      items.push(item("error", "agy", el("pre", { class: "output error", text: raw.join("\n") })));
+    }
     raw = [];
   };
   const lines = text.split("\n");
@@ -394,10 +399,11 @@ function renderAgyAttempt(text, run) {
         // The step's place in the list; filled in once its updates are read
         items.push(step);
       }
-      step.state = update.state;
+      if (step.state !== "DONE" || update.state === "DONE") step.state = update.state || step.state;
       step.tool = update.tool_info || step.tool;
       step.name = update.tool_name || step.name;
       if (update.text_delta) step.text += update.text_delta;
+      if (update.thinking_replace != null) step.thinking = update.thinking_replace;
       if (update.thinking_delta) step.thinking += update.thinking_delta;
       if (update.thinking) step.thinking += update.thinking;
     } else if (event.event === "result") {
