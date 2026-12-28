@@ -91,6 +91,7 @@ DIFF_MAX_BYTES="${DIFF_MAX_BYTES:-90000}"
 
 # Review mode & domain intelligence
 REVIEW_MODE="${REVIEW_MODE:-standard}" # "standard" or "hackathon"
+PR_FORMAL_REVIEWS="${PR_FORMAL_REVIEWS:-false}" # false = normal deletable PR comments; true = formal GitHub APPROVE / REQUEST_CHANGES reviews
 STACK_LENSES_AUTO="${STACK_LENSES_AUTO:-true}" # auto-detect android / web checklists from PR diff
 REPO_RULES_FILE="${REPO_RULES_FILE:-.review-agent.md}" # per-repo rules & hackathon idea brief
 REPO_RULES_MAX_CHARS="${REPO_RULES_MAX_CHARS:-8000}"
@@ -2051,7 +2052,7 @@ PROMPT_EOF
   # 8. Post response to PR or Issue
   local review_event="" verdict_first_line credit_verb="Replied by"
   verdict_first_line=$(printf '%s\n' "$ai_reply" | head -n 1)
-  if [ "$item_type" = "Pull Request" ]; then
+  if [ "$item_type" = "Pull Request" ] && [ "${PR_FORMAL_REVIEWS:-false}" = "true" ]; then
     if printf '%s\n' "$verdict_first_line" | grep -qiE '^\*{0,2}Verdict:[[:space:]]*(Ready to merge|Approve)\b'; then
       review_event="APPROVE"
     elif printf '%s\n' "$verdict_first_line" | grep -qiE '^\*{0,2}Verdict:[[:space:]]*(Changes required|Request changes)\b'; then

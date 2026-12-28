@@ -11,6 +11,8 @@ ExecStart=/usr/bin/env bash %h/github-review-agent/review-agent.sh
 
 # `claude` and `agy` are usually installed to ~/.local/bin, which is not on systemd's default PATH
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=%h
+Environment=AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true
 
 # Environment file containing credentials and bot configuration
 # Permissions MUST be 0600 (chmod 600 .env)

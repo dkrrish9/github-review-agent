@@ -8,6 +8,8 @@ Type=simple
 WorkingDirectory=%h/github-review-agent
 ExecStart=/usr/bin/env node %h/github-review-agent/settings-server.mjs
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=%h
+Environment=AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true
 # Port on 127.0.0.1 that nginx proxies /api/ to
 Environment=SETTINGS_PORT=9098
 
