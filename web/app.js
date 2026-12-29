@@ -37,6 +37,7 @@ const state = {
   followBottom: false,
   programmaticScrollUntil: 0,
   lastRunStatus: null,
+  vmOnline: null,
 };
 
 // ---------------------------------------------------------------------------
@@ -181,14 +182,32 @@ function matchesQuickFilter(run) {
   }
 }
 
+function renderLiveBadge() {
+  const badge = $("live");
+  if (!badge || state.vmOnline === null) return;
+  const running = state.runs.filter((run) => run.status === "running").length;
+  badge.hidden = false;
+  badge.classList.toggle("offline", !state.vmOnline);
+  badge.textContent = state.vmOnline ? "Live" : "Offline";
+  badge.title = state.vmOnline
+    ? (running ? `VM online · ${running} active` : "VM online · polling live")
+    : "Cannot reach VM — retrying...";
+}
+
 async function loadIndex() {
   let text;
   try {
     text = await fetchText("runs/index.json");
+    state.vmOnline = true;
   } catch {
-    text = "[]";
+    state.vmOnline = false;
+    renderLiveBadge();
+    return false;
   }
-  if (text === state.indexText) return false;
+  if (text === state.indexText) {
+    renderLiveBadge();
+    return false;
+  }
   state.indexText = text;
   try {
     state.runs = JSON.parse(text);
@@ -221,7 +240,7 @@ function renderList() {
 
   $("summary").textContent = `${state.runs.length} ${state.runs.length === 1 ? "reply" : "replies"}` +
     (queued.length ? ` · ${queued.length} queued` : "");
-  $("live").hidden = running === 0;
+  renderLiveBadge();
   $("empty").hidden = state.runs.length > 0;
 
   const statsEl = $("sidebar-stats");

@@ -477,6 +477,14 @@ pre.output::-webkit-scrollbar-track,
   background: currentColor;
   animation: live-pulse 2.2s ease-in-out infinite;
 }
+.live.offline {
+  color: var(--status-error);
+  background: var(--status-error-bg);
+  border-color: var(--status-error-border);
+}
+.live.offline::before {
+  animation: none;
+}
 
 /* Split layout */
 .layout {
