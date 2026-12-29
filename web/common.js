@@ -26,3 +26,170 @@ function modelName(id) {
   const family = match[1][0].toUpperCase() + match[1].slice(1);
   return `Claude ${family} ${match[2]}${match[3] ? "." + match[3] : ""}`;
 }
+
+// Crisp 14x14 monochrome stroke-only inline SVGs (no raw HTML injection)
+const SVG_NS = "http://www.w3.org/2000/svg";
+const ICON_PATHS = {
+  sun: [
+    ["circle", { cx: 12, cy: 12, r: 4 }],
+    ["path", { d: "M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" }],
+  ],
+  moon: [
+    ["path", { d: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" }],
+  ],
+  monitor: [
+    ["rect", { x: 2, y: 3, width: 20, height: 14, rx: 2 }],
+    ["path", { d: "M8 21h8M12 17v4" }],
+  ],
+  terminal: [
+    ["path", { d: "m4 17 6-6-6-6M12 19h8" }],
+  ],
+  file: [
+    ["path", { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }],
+    ["path", { d: "M14 2v6h6M8 13h8M8 17h5" }],
+  ],
+  search: [
+    ["circle", { cx: 11, cy: 11, r: 7 }],
+    ["path", { d: "m20 20-3.5-3.5" }],
+  ],
+  spark: [
+    ["path", { d: "M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" }],
+  ],
+  message: [
+    ["path", { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" }],
+  ],
+  check: [
+    ["path", { d: "M20 6 9 17l-5-5" }],
+  ],
+  "check-sm": [
+    ["path", { d: "M19 7 9.5 16.5 5 12" }],
+  ],
+  alert: [
+    ["circle", { cx: 12, cy: 12, r: 9 }],
+    ["path", { d: "M12 8v5M12 16h.01" }],
+  ],
+  copy: [
+    ["rect", { x: 9, y: 9, width: 13, height: 13, rx: 2 }],
+    ["path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }],
+  ],
+  "arrow-left": [
+    ["path", { d: "M19 12H5M12 19l-7-7 7-7" }],
+  ],
+  external: [
+    ["path", { d: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3" }],
+  ],
+  dot: [
+    ["circle", { cx: 12, cy: 12, r: 3.5 }],
+  ],
+};
+
+function svgIcon(name, size = 14) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.9");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add("icon");
+  const shapes = ICON_PATHS[name] || ICON_PATHS.dot;
+  for (const [tag, attrs] of shapes) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    svg.appendChild(node);
+  }
+  return svg;
+}
+
+function copyButton(getText, label = "Copy") {
+  let timer = null;
+  const setLabel = (iconName, text, copied = false) => {
+    btn.replaceChildren(svgIcon(iconName, 13), el("span", { text }));
+    btn.classList.toggle("copied", copied);
+  };
+  const btn = el("button", {
+    type: "button",
+    class: "copy-btn",
+    "aria-label": label,
+    onclick: async (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const text = typeof getText === "function" ? getText() : String(getText || "");
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const area = document.createElement("textarea");
+          area.value = text;
+          area.style.position = "fixed";
+          area.style.opacity = "0";
+          document.body.appendChild(area);
+          area.select();
+          document.execCommand("copy");
+          area.remove();
+        }
+        setLabel("check-sm", "Copied", true);
+        clearTimeout(timer);
+        timer = setTimeout(() => setLabel("copy", label, false), 1500);
+      } catch {
+        setLabel("alert", "Failed", false);
+        clearTimeout(timer);
+        timer = setTimeout(() => setLabel("copy", label, false), 1500);
+      }
+    },
+  });
+  setLabel("copy", label, false);
+  return btn;
+}
+
+// Theme preference: auto (system) -> dark (Obsidian) -> light -> auto
+const THEME_KEY = "review-agent-theme";
+const THEME_ORDER = ["auto", "dark", "light"];
+const THEME_META = {
+  auto: { label: "Auto", icon: "monitor" },
+  dark: { label: "Dark", icon: "moon" },
+  light: { label: "Light", icon: "sun" },
+};
+
+function readTheme() {
+  try {
+    const val = localStorage.getItem(THEME_KEY);
+    return THEME_ORDER.includes(val) ? val : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+function applyTheme(mode) {
+  if (mode === "dark" || mode === "light") document.documentElement.dataset.theme = mode;
+  else delete document.documentElement.dataset.theme;
+  const btn = $("theme-toggle");
+  if (!btn) return;
+  const meta = THEME_META[mode] || THEME_META.auto;
+  btn.replaceChildren(svgIcon(meta.icon, 14), el("span", { text: meta.label }));
+  btn.title = `Theme: ${meta.label} (click to switch)`;
+  btn.setAttribute("aria-label", `Theme: ${meta.label}`);
+}
+
+function initThemeToggle() {
+  let current = readTheme();
+  applyTheme(current);
+  const btn = $("theme-toggle");
+  if (!btn) return;
+  btn.addEventListener("click", () => {
+    const next = THEME_ORDER[(THEME_ORDER.indexOf(current) + 1) % THEME_ORDER.length];
+    current = next;
+    try {
+      if (next === "auto") localStorage.removeItem(THEME_KEY);
+      else localStorage.setItem(THEME_KEY, next);
+    } catch {
+      // Ignore storage errors
+    }
+    applyTheme(next);
+  });
+}
+
+initThemeToggle();

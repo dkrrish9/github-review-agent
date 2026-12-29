@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow">
   <title>Review Agent Activity</title>
+  <script>try{var t=localStorage.getItem("review-agent-theme");if(t==="dark"||t==="light")document.documentElement.dataset.theme=t;}catch(e){}</script>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -15,7 +16,10 @@
       <a href="settings.html">Settings</a>
     </nav>
     <span id="summary" class="muted"></span>
-    <span id="live" class="live" hidden>Live</span>
+    <div class="topbar-right">
+      <span id="live" class="live" hidden>Live</span>
+      <button id="theme-toggle" class="icon-button" type="button" title="Switch theme"></button>
+    </div>
   </header>
 
   <div class="layout">
@@ -32,6 +36,7 @@
           <option value="interrupted">Interrupted</option>
         </select>
       </div>
+      <div id="sidebar-stats" class="sidebar-stats muted" hidden></div>
       <ol id="runs" class="runs"></ol>
       <p id="empty" class="muted empty" hidden>No replies recorded yet. Records are kept for a week.</p>
     </aside>

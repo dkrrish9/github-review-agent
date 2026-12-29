@@ -21,15 +21,28 @@ const STATUS_LABELS = {
 const ROLE_LABELS = { admin: "Admin", contributor: "Contributor (review only)" };
 
 // Pixels from the bottom of the detail pane that still count as "at the bottom"
-const BOTTOM_SLACK = 48;
+const BOTTOM_SLACK = 56;
 
 // Every reply sits in the queue for a moment; shorter waits than this aren't shown
 const WAIT_SHOWN_MS = 60000;
 
-const state = { runs: [], indexText: "", selectedId: null, detailKey: "", shownId: null, renderSeq: 0, expanded: new Set(), polling: false };
+const state = {
+  runs: [],
+  indexText: "",
+  selectedId: null,
+  detailKey: "",
+  shownId: null,
+  renderSeq: 0,
+  expanded: new Set(),
+  polling: false,
+  activeTab: "timeline",
+  followBottom: false,
+  programmaticScrollUntil: 0,
+  lastRunStatus: null,
+};
 
 // ---------------------------------------------------------------------------
-// Small helpers (el, $ and modelName are in common.js)
+// Small helpers (el, $, modelName, svgIcon and copyButton are in common.js)
 // ---------------------------------------------------------------------------
 function markdown(text) {
   const node = el("div", { class: "md" });
@@ -38,13 +51,20 @@ function markdown(text) {
     link.target = "_blank";
     link.rel = "noopener noreferrer";
   }
+  for (const pre of node.querySelectorAll("pre")) {
+    if (!pre.querySelector("code")) continue;
+    const wrap = el("div", { class: "code-wrap" });
+    pre.parentNode.insertBefore(wrap, pre);
+    wrap.appendChild(pre);
+    wrap.appendChild(copyButton(() => pre.textContent || "", "Copy"));
+  }
   return node;
 }
 
 // Only GitHub links from the record become clickable
-function githubLink(url, text) {
+function githubLink(url, text, cls = "") {
   return typeof url === "string" && url.startsWith("https://github.com/")
-    ? el("a", { href: url, target: "_blank", rel: "noopener noreferrer", text })
+    ? el("a", { href: url, target: "_blank", rel: "noopener noreferrer", class: cls || null, text })
     : el("span", { text });
 }
 
@@ -184,10 +204,33 @@ function renderList() {
   });
 
   const running = state.runs.filter((run) => run.status === "running").length;
+  const posted = state.runs.filter((run) => run.status === "posted").length;
+  const durations = state.runs
+    .filter((run) => run.started_at && run.finished_at)
+    .map((run) => between(run.started_at, run.finished_at))
+    .filter((ms) => ms != null && ms >= 0);
+  const avgMs = durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length : null;
+
   $("summary").textContent = `${state.runs.length} ${state.runs.length === 1 ? "reply" : "replies"} recorded` +
     (queued.length ? ` · ${queued.length} queued` : "");
   $("live").hidden = running === 0;
   $("empty").hidden = state.runs.length > 0;
+
+  const statsEl = $("sidebar-stats");
+  if (statsEl) {
+    if (state.runs.length > 0) {
+      const parts = [
+        running ? `${running} running` : `${state.runs.length} ${state.runs.length === 1 ? "run" : "runs"}`,
+        `${posted} posted`,
+        queued.length ? `${queued.length} queued` : "",
+        avgMs != null ? `avg ${formatDuration(avgMs)}` : "",
+      ].filter(Boolean);
+      statsEl.textContent = parts.join(" · ");
+      statsEl.hidden = false;
+    } else {
+      statsEl.hidden = true;
+    }
+  }
 
   const list = $("runs");
   list.replaceChildren(
@@ -221,10 +264,50 @@ function renderList() {
 // ---------------------------------------------------------------------------
 // Attempt timelines
 // ---------------------------------------------------------------------------
+function defaultIconForKind(kind) {
+  switch (kind) {
+    case "thinking": return "spark";
+    case "tool": return "terminal";
+    case "text": return "message";
+    case "result": return "check";
+    case "error": return "alert";
+    default: return "dot";
+  }
+}
+
+function toolIconForName(name) {
+  switch (name) {
+    case "read_file":
+    case "view_file":
+    case "Read":
+    case "Edit":
+    case "Write":
+      return "file";
+    case "grep_search":
+    case "find_by_name":
+    case "search_web":
+    case "Grep":
+    case "Glob":
+    case "WebSearch":
+      return "search";
+    default:
+      return "terminal";
+  }
+}
+
 function item(kind, label, body, extra = {}) {
+  const iconName = extra.icon || defaultIconForKind(kind);
   return el("li", { class: `event event-${kind}${extra.nested ? " nested" : ""}` },
-    el("div", { class: "event-label", text: label }),
-    el("div", { class: "event-body" }, body));
+    el("div", { class: "event-node" }, svgIcon(iconName, 12)),
+    el("div", { class: "event-content" },
+      extra.hideLabel ? null : el("div", { class: "event-label", text: label }),
+      el("div", { class: "event-body" }, body)));
+}
+
+function toolCallBox(summary, copyable = false) {
+  const code = el("code", { class: "tool-call", text: summary });
+  if (!copyable) return code;
+  return el("div", { class: "tool-call-wrap" }, code, copyButton(() => summary || "", "Copy"));
 }
 
 function toolResultText(block) {
@@ -287,8 +370,28 @@ function thinkingBody(text) {
   return node;
 }
 
+function thinkingPreview(text) {
+  const first = (text || "")
+    .split("\n")
+    .map((line) => line.replace(/^[#>*\-\s]+/, "").replace(/\*\*/g, "").replace(/`/g, "").trim())
+    .find(Boolean) || "";
+  return first.length > 96 ? `${first.slice(0, 96)}…` : first;
+}
+
+function thinkingBlock(text, key, isRunning = false) {
+  const trimmed = (text || "").trim();
+  const defaultOpen = Boolean(isRunning) || trimmed.length <= 500;
+  const details = el("details", { class: "thinking-box", "data-key": key, open: defaultOpen },
+    el("summary", {},
+      el("span", { class: "thinking-summary-meta", text: `Thinking · ${formatNumber(trimmed.length)} chars` }),
+      el("span", { class: "thinking-preview", text: thinkingPreview(trimmed) })),
+    thinkingBody(trimmed));
+  return item("thinking", "Thinking", details, { hideLabel: true, icon: "spark" });
+}
+
 // Claude Code CLI: the stream-json event log
-function renderCliAttempt(events, run) {
+function renderCliAttempt(events, run, attempt) {
+  const isRunning = attempt?.status === "running";
   const results = new Map();
   for (const event of events) {
     if (event.type !== "user" || !Array.isArray(event.message?.content)) continue;
@@ -298,6 +401,7 @@ function renderCliAttempt(events, run) {
   }
 
   let cwd = "";
+  let thinkCount = 0;
   const items = [];
   for (const event of events) {
     const nested = Boolean(event.parent_tool_use_id);
@@ -306,25 +410,28 @@ function renderCliAttempt(events, run) {
       const where = cwd.includes("/worktree.") && run.checkout
         ? `the checkout of ${run.repo} at ${run.checkout}`
         : cwd || "?";
-      items.push(item("session", "Started", `${modelName(event.model)} in ${where}`));
+      items.push(item("session", "Started", `${modelName(event.model)} in ${where}`, { nested }));
     } else if (event.type === "assistant" && Array.isArray(event.message?.content)) {
       for (const block of event.message.content) {
         if (block.type === "thinking") {
-          items.push(item("thinking", "Thinking", thinkingBody(block.thinking), { nested }));
+          const t = thinkingBlock(block.thinking, `cli-think-${run.id}-${attempt?.n || 1}-${thinkCount++}`, isRunning);
+          if (nested) t.classList.add("nested");
+          items.push(t);
         } else if (block.type === "text" && block.text?.trim()) {
           items.push(item("text", "Claude", markdown(block.text), { nested }));
         } else if (block.type === "tool_use") {
           const output = results.get(block.id);
           const outputText = toolResultText(output);
+          const summary = toolSummary(block.name, block.input || {}, cwd);
           items.push(item("tool", block.name, el("div", {},
-            el("code", { class: "tool-call", text: toolSummary(block.name, block.input || {}, cwd) }),
+            toolCallBox(summary, block.name === "Bash"),
             block.input?.description ? el("div", { class: "muted small", text: block.input.description }) : null,
             outputText == null
               ? el("div", { class: "muted small", text: "Waiting for output..." })
               : el("details", { "data-key": `out-${block.id}` },
                   el("summary", { text: output.is_error ? "Error output" : `Output (${formatNumber(outputText.length)} characters)` }),
                   collapsibleOutput(outputText, output.is_error, `out-${block.id}`))
-          ), { nested }));
+          ), { nested, icon: toolIconForName(block.name) }));
         }
       }
     } else if (event.type === "result") {
@@ -360,7 +467,8 @@ function agyToolSummary(name, params, cwd) {
 // as updates with the same step_index: an ACTIVE one when it starts, text deltas as it is
 // written, and a DONE one at the end. Lines that aren't JSON are agy's own messages, such as an
 // unknown model or a timeout.
-function renderAgyAttempt(text, run) {
+function renderAgyAttempt(text, run, attempt) {
+  const isRunning = attempt?.status === "running";
   const items = [];
   const steps = new Map();
   let cwd = "";
@@ -394,9 +502,8 @@ function renderAgyAttempt(text, run) {
       const update = event.step_update || {};
       let step = steps.get(update.step_index);
       if (!step) {
-        step = { type: update.step_type, text: "", thinking: "" };
+        step = { index: update.step_index, type: update.step_type, text: "", thinking: "" };
         steps.set(update.step_index, step);
-        // The step's place in the list; filled in once its updates are read
         items.push(step);
       }
       if (step.state !== "DONE" || update.state === "DONE") step.state = update.state || step.state;
@@ -424,35 +531,40 @@ function renderAgyAttempt(text, run) {
   });
   flushRaw();
 
-  return items.flatMap((entry) => {
+  return items.flatMap((entry, idx) => {
     if (entry instanceof Node) return [entry];
     const step = entry;
     if (step.type === "tool") {
+      const toolName = step.name || step.tool?.name || "tool";
       const params = step.tool?.parameters || {};
       const output = step.tool?.output;
-      const key = `agy-${run.id}-${items.indexOf(entry)}`;
-      return [item("tool", step.name || step.tool?.name || "tool", el("div", {},
-        el("code", { class: "tool-call", text: agyToolSummary(step.name || step.tool?.name, params, cwd) }),
+      const summary = agyToolSummary(toolName, params, cwd);
+      const key = `agy-${run.id}-${attempt?.n || 1}-${step.index ?? idx}`;
+      return [item("tool", toolName, el("div", {},
+        toolCallBox(summary, toolName === "run_command"),
         step.state === "ACTIVE"
           ? el("div", { class: "muted small", text: "Waiting for output..." })
           : output == null
             ? null
             : el("details", { "data-key": key },
                 el("summary", { text: `Output (${formatNumber(String(output).length)} characters)` }),
-                collapsibleOutput(String(output), false, key))))];
+                collapsibleOutput(String(output), false, key))), { icon: toolIconForName(toolName) })];
     }
     if (step.type === "agent_response") {
-      return [
-        step.thinking.trim() ? item("thinking", "Thinking", thinkingBody(step.thinking)) : null,
-        step.text.trim() ? item("text", "agy", markdown(step.text)) : null,
-      ].filter(Boolean);
+      const out = [];
+      if (step.thinking.trim()) {
+        out.push(thinkingBlock(step.thinking, `agy-think-${run.id}-${attempt?.n || 1}-${step.index ?? idx}`, isRunning && step.state !== "DONE"));
+      }
+      if (step.text.trim()) out.push(item("text", "agy", markdown(step.text)));
+      return out;
     }
     return [];
   });
 }
 
 // Claude API: the server-sent events of one streamed request
-function renderApiAttempt(events) {
+function renderApiAttempt(events, run, attempt) {
+  const isRunning = attempt?.status === "running";
   const blocks = [];
   let start = null;
   let end = null;
@@ -481,10 +593,13 @@ function renderApiAttempt(events) {
     }
   }
   if (start) items.unshift(item("session", "Started", modelName(start.model)));
-  for (const block of blocks.filter(Boolean)) {
-    if (block.type === "thinking") items.push(item("thinking", "Thinking", thinkingBody(block.text)));
-    else if (block.type === "text") items.push(item("text", "Claude", markdown(block.text)));
-  }
+  blocks.filter(Boolean).forEach((block, idx) => {
+    if (block.type === "thinking") {
+      items.push(thinkingBlock(block.text, `api-think-${run.id}-${attempt?.n || 1}-${idx}`, isRunning));
+    } else if (block.type === "text") {
+      items.push(item("text", "Claude", markdown(block.text)));
+    }
+  });
   if (end) {
     const facts = [
       `Stopped: ${end.delta?.stop_reason}`,
@@ -497,7 +612,8 @@ function renderApiAttempt(events) {
 }
 
 // OpenAI-compatible API (NVIDIA NIM, Gemini OpenAI endpoint, OpenRouter, Groq, etc.): SSE chunks
-function renderOpenAiAttempt(events) {
+function renderOpenAiAttempt(events, run, attempt) {
+  const isRunning = attempt?.status === "running";
   let model = "";
   let reasoning = "";
   let text = "";
@@ -538,7 +654,9 @@ function renderOpenAiAttempt(events) {
     return "";
   });
   if (model) items.unshift(item("session", "Started", model));
-  if (reasoning.trim()) items.push(item("thinking", "Thinking", thinkingBody(reasoning)));
+  if (reasoning.trim()) {
+    items.push(thinkingBlock(reasoning, `openai-think-${run.id}-${attempt?.n || 1}`, isRunning && !text.trim()));
+  }
   if (text.trim()) items.push(item("text", "Response", markdown(text)));
   if (finishReason || usage) {
     const facts = [
@@ -557,12 +675,12 @@ async function renderAttempt(run, attempt) {
     const text = await fetchText(`runs/${encodeURIComponent(run.id)}/${encodeURIComponent(attempt.file)}`);
     if (attempt.backend === "agy" && attempt.file.endsWith(".txt")) {
       body = [item("text", "Output", collapsibleOutput(text, false, `attempt-${attempt.n}`))];
-    } else if (attempt.backend === "agy") body = renderAgyAttempt(text, run);
+    } else if (attempt.backend === "agy") body = renderAgyAttempt(text, run, attempt);
     else {
       const events = parseJsonLines(text);
-      if (attempt.backend === "claude-cli") body = renderCliAttempt(events, run);
-      else if (["openai-api", "gemini-api", "nvidia-api", "openrouter-api"].includes(attempt.backend)) body = renderOpenAiAttempt(events);
-      else body = renderApiAttempt(events);
+      if (attempt.backend === "claude-cli") body = renderCliAttempt(events, run, attempt);
+      else if (["openai-api", "gemini-api", "nvidia-api", "openrouter-api"].includes(attempt.backend)) body = renderOpenAiAttempt(events, run, attempt);
+      else body = renderApiAttempt(events, run, attempt);
     }
   } catch (error) {
     body = [item("error", "Missing", `The log for this attempt couldn't be loaded (${error.message}).`)];
@@ -574,8 +692,8 @@ async function renderAttempt(run, attempt) {
     el("h3", {},
       `Attempt ${attempt.n}: ${attempt.backend}, ${modelName(attempt.model)}`,
       el("span", { class: `badge attempt-${attempt.status}`, text: label }),
-      el("span", { class: "muted small" },
-        liveDuration(attempt.started_at, attempt.finished_at, attempt.effort ? ` effort ${attempt.effort} · ` : " ", ""))),
+      el("span", { class: "muted small attempt-meta" },
+        liveDuration(attempt.started_at, attempt.finished_at, attempt.effort ? `effort ${attempt.effort} · ` : "", ""))),
     el("ol", { class: "timeline" }, body));
 }
 
@@ -609,35 +727,53 @@ function renderBackendsChain(run) {
 // ---------------------------------------------------------------------------
 // Run detail
 // ---------------------------------------------------------------------------
-function fact(label, value) {
-  return value ? [el("dt", { text: label }), el("dd", {}, value)] : [];
+function metaItem(label, value) {
+  if (!value) return null;
+  return el("div", { class: "meta-item" },
+    el("div", { class: "meta-label", text: label }),
+    el("div", { class: "meta-value" }, value));
+}
+
+function metaRowFull(label, value) {
+  if (!value) return null;
+  return el("div", { class: "meta-row-full" },
+    el("div", { class: "meta-label", text: label }),
+    el("div", { class: "meta-value" }, value));
 }
 
 function nearBottom(node) {
   return node.scrollTop + node.clientHeight >= node.scrollHeight - BOTTOM_SLACK;
 }
 
-// Swap in freshly rendered content without moving the reader. Everything here
-// runs in one go, after all fetches, so a scroll made while the page was
-// fetching is kept instead of being undone. Returns whether content was added
-// below what the reader can see.
-function swapDetail(sections) {
+// Swap in freshly rendered content while preserving disclosure states and scroll
+// offsets. When shouldFollow is true (active live run and user hasn't scrolled
+// away), smoothly stick to the bottom so new Thinking & tool steps stream into view.
+function swapDetail(sections, shouldFollow = false) {
   const detail = $("detail");
-  const open = new Set([...detail.querySelectorAll("details[open][data-key]")].map((node) => node.dataset.key));
+  const open = new Map([...detail.querySelectorAll("details[data-key]")].map((node) => [node.dataset.key, node.open]));
   const scrolled = new Map([...detail.querySelectorAll("[data-scroll-key]")].map((node) => [node.dataset.scrollKey, node.scrollTop]));
   const scroll = detail.scrollTop;
   const height = detail.scrollHeight;
 
   detail.replaceChildren(...sections);
   for (const node of detail.querySelectorAll("details[data-key]")) {
-    if (open.has(node.dataset.key)) node.open = true;
+    if (open.has(node.dataset.key)) node.open = open.get(node.dataset.key);
   }
   for (const node of detail.querySelectorAll("[data-scroll-key]")) {
     const top = scrolled.get(node.dataset.scrollKey);
     if (top) node.scrollTop = top;
   }
-  // Writing scrollTop stops a scroll in progress, so only write it if it moved
-  if (detail.scrollTop !== scroll) detail.scrollTop = scroll;
+
+  if (shouldFollow) {
+    state.programmaticScrollUntil = Date.now() + 200;
+    detail.scrollTop = detail.scrollHeight;
+    $("jump").hidden = true;
+    return false;
+  }
+  if (detail.scrollTop !== scroll) {
+    state.programmaticScrollUntil = Date.now() + 120;
+    detail.scrollTop = scroll;
+  }
   return detail.scrollHeight > height && !nearBottom(detail);
 }
 
@@ -667,71 +803,139 @@ async function renderDetail(force = false) {
     }
   }
   const place = run.status === "queued" ? queuedRuns().findIndex((queued) => queued.id === run.id) + 1 : 0;
-  const key = JSON.stringify([run, attemptSizes, place]);
+  const key = JSON.stringify([run, attemptSizes, place, state.activeTab]);
   if (id !== state.selectedId || (!force && key === state.detailKey)) return;
   state.detailKey = key;
   // Another reply being selected, or a newer render, makes this one stale
   const seq = ++state.renderSeq;
   const stale = () => seq !== state.renderSeq || id !== state.selectedId;
 
+  const isLiveRun = run.status === "running" || run.status === "queued";
+  const wasSameRun = state.shownId === id;
+  const justFinished = wasSameRun && (state.lastRunStatus === "running" || state.lastRunStatus === "queued") && !isLiveRun;
+
+  const backLink = el("a", { href: "#", class: "back" }, svgIcon("arrow-left", 14), "All replies");
+  const replyLink = run.reply_url
+    ? el("a", { href: run.reply_url, target: "_blank", rel: "noopener noreferrer", class: "external-link" },
+        "View on GitHub", svgIcon("external", 12))
+    : null;
+
   const header = el("div", { class: "detail-header" },
-    el("a", { href: "#", class: "back", text: "All replies" }),
-    el("h2", {}, githubLink(run.url, `${run.repo} #${run.number}`), " ", statusBadge(run.status)),
-    run.reply_url ? githubLink(run.reply_url, "View the posted reply on GitHub") : null);
+    backLink,
+    el("div", { class: "detail-header-row" },
+      el("h2", {}, githubLink(run.url, `${run.repo} #${run.number}`), " ", statusBadge(run.status)),
+      replyLink));
 
   const comment = el("div", { class: "comment" },
     el("div", { class: "muted small" }, githubLink(run.comment_url, `@${run.author} commented`), ` · ${formatTime(run.started_at || run.queued_at)}`),
     el("div", { class: "comment-text", text: run.comment || "" }));
 
   const waited = between(run.queued_at, run.started_at);
-  const facts = el("dl", { class: "facts" },
-    fact("Place in queue", placeText(place)),
-    fact("Waited in queue", run.started_at && waited >= WAIT_SHOWN_MS ? formatDuration(waited) : ""),
-    fact("Asked as", ROLE_LABELS[run.role] || ""),
-    fact("Type", run.type),
-    fact("Answered by", run.answered_by ? `${modelName(run.answered_by.model)}${run.answered_by.effort ? `, effort ${run.answered_by.effort}` : ""} (${run.answered_by.backend})` : ""),
-    fact("Requested method", run.requested_method),
-    fact("Requested model", run.requested_model ? modelName(run.requested_model) : ""),
-    fact("Effort", run.effort),
-    fact("Review mode", run.review_mode === "hackathon" ? "Hackathon (demo-killers only)" : ""),
-    fact("Stack lenses", run.stack_lenses),
-    fact("Repo rules", run.repo_rules),
-    fact("API full files", run.api_full_files),
-    fact("Backends", renderBackendsChain(run)),
-    fact("CI", run.ci),
-    fact("Checkout", run.checkout ? `commit ${run.checkout}` : ""),
-    fact("Duration", run.started_at ? liveDuration(run.started_at, run.finished_at, "", run.finished_at ? "" : " so far") : ""));
+  const gridItems = [
+    metaItem("Queue", placeText(place)),
+    metaItem("Waited", run.started_at && waited >= WAIT_SHOWN_MS ? formatDuration(waited) : ""),
+    metaItem("Role", ROLE_LABELS[run.role] || ""),
+    metaItem("Type", run.type),
+    metaItem("Answered by", run.answered_by ? `${modelName(run.answered_by.model)}${run.answered_by.effort ? ` (${run.answered_by.effort})` : ""}` : ""),
+    metaItem("Method", run.requested_method),
+    metaItem("Model", run.requested_model ? modelName(run.requested_model) : ""),
+    metaItem("Effort", run.effort),
+    metaItem("Mode", run.review_mode === "hackathon" ? "Hackathon" : ""),
+    metaItem("Stack lenses", run.stack_lenses),
+    metaItem("API files", run.api_full_files),
+    metaItem("Checkout", run.checkout ? `commit ${run.checkout}` : ""),
+    metaItem("Duration", run.started_at ? liveDuration(run.started_at, run.finished_at, "", run.finished_at ? "" : " so far") : ""),
+  ].filter(Boolean);
 
-  const attempts = await Promise.all((run.attempts || []).map((attempt) => renderAttempt(run, attempt)));
+  const metaCard = el("div", { class: "meta-card" },
+    el("div", { class: "meta-grid" }, gridItems),
+    metaRowFull("Backends", renderBackendsChain(run)),
+    metaRowFull("CI", run.ci),
+    metaRowFull("Repo rules", run.repo_rules));
 
-  const sections = [header, comment, facts];
-  sections.push(el("h3", { class: "section-title", text: "Activity" }));
-  const waiting = run.status === "queued"
-    ? "Waiting for its turn. The bot answers one mention at a time, oldest first."
-    : "Gathering the diff, CI results and the code checkout...";
-  sections.push(...(attempts.length ? attempts : [el("p", { class: "muted", text: waiting })]));
+  // Fetch optional reply & prompt files in parallel
+  let replyText = null;
   if (run.status === "posted" || run.status === "post_failed") {
     try {
-      const reply = await fetchText(`runs/${encodeURIComponent(id)}/reply.md`);
-      const label = run.status === "posted" ? "Posted reply" : "Reply (posting it failed)";
-      sections.push(el("details", { "data-key": "reply" }, el("summary", { text: label }), el("div", { class: "reply" }, markdown(reply))));
+      replyText = await fetchText(`runs/${encodeURIComponent(id)}/reply.md`);
     } catch {
-      // No reply file
+      replyText = null;
     }
   }
+  let promptText = null;
   try {
-    const prompt = await fetchText(`runs/${encodeURIComponent(id)}/prompt.txt`);
-    sections.push(el("details", { "data-key": "prompt" }, el("summary", { text: `Prompt sent to the model (${formatNumber(prompt.length)} characters)` }), collapsibleOutput(prompt, false, "prompt")));
+    promptText = await fetchText(`runs/${encodeURIComponent(id)}/prompt.txt`);
   } catch {
-    // The prompt isn't written yet
+    promptText = null;
+  }
+
+  const switchTab = (tab) => {
+    if (state.activeTab === tab) return;
+    state.activeTab = tab;
+    if (tab !== "timeline") $("jump").hidden = true;
+    renderDetail(true);
+  };
+
+  const viewTabs = el("div", { class: "view-tabs", role: "tablist" },
+    el("button", {
+      type: "button",
+      role: "tab",
+      "aria-selected": String(state.activeTab === "timeline"),
+      onclick: () => switchTab("timeline"),
+    }, "Timeline", (run.attempts?.length ? el("span", { class: "view-tab-meta", text: String(run.attempts.length) }) : null)),
+    el("button", {
+      type: "button",
+      role: "tab",
+      "aria-selected": String(state.activeTab === "reply"),
+      onclick: () => switchTab("reply"),
+    }, "Final Reply"),
+    el("button", {
+      type: "button",
+      role: "tab",
+      "aria-selected": String(state.activeTab === "prompt"),
+      onclick: () => switchTab("prompt"),
+    }, "Prompt", promptText != null ? el("span", { class: "view-tab-meta", text: formatNumber(promptText.length) }) : null));
+
+  const bodySections = [];
+  if (state.activeTab === "timeline") {
+    const attempts = await Promise.all((run.attempts || []).map((attempt) => renderAttempt(run, attempt)));
+    const waiting = run.status === "queued"
+      ? "Waiting for its turn. The bot answers one mention at a time, oldest first."
+      : "Gathering the diff, CI results and the code checkout...";
+    bodySections.push(...(attempts.length ? attempts : [el("p", { class: "muted", text: waiting })]));
+  } else if (state.activeTab === "reply") {
+    if (replyText != null) {
+      const label = run.status === "posted" ? "Posted reply" : "Reply (posting it failed)";
+      bodySections.push(el("div", { class: "panel-card" },
+        el("div", { class: "panel-card-head" },
+          el("strong", { text: label }),
+          copyButton(() => replyText, "Copy reply")),
+        el("div", { class: "reply" }, markdown(replyText))));
+    } else {
+      bodySections.push(el("div", { class: "panel-card muted", text: isLiveRun ? "Waiting for the final reply..." : "No final reply recorded for this run." }));
+    }
+  } else if (state.activeTab === "prompt") {
+    if (promptText != null) {
+      bodySections.push(el("div", { class: "panel-card" },
+        el("div", { class: "panel-card-head" },
+          el("strong", { text: `Prompt sent to the model (${formatNumber(promptText.length)} characters)` }),
+          copyButton(() => promptText, "Copy prompt")),
+        collapsibleOutput(promptText, false, "prompt")));
+    } else {
+      bodySections.push(el("div", { class: "panel-card muted", text: "The prompt hasn't been written yet." }));
+    }
   }
 
   if (stale()) return;
-  const update = state.shownId === id;
-  const grewBelow = swapDetail(sections);
+  const inner = el("div", { class: "detail-inner" }, header, comment, metaCard, viewTabs, ...bodySections);
+
+  if (!wasSameRun && isLiveRun) state.followBottom = true;
+  const shouldFollow = state.activeTab === "timeline" && state.followBottom && (isLiveRun || justFinished);
+  const grewBelow = swapDetail([inner], shouldFollow);
+
   state.shownId = id;
-  // On a live update, point out new activity below instead of scrolling to it
-  if (update && grewBelow) $("jump").hidden = false;
+  state.lastRunStatus = run.status;
+  if (wasSameRun && state.activeTab === "timeline" && grewBelow) $("jump").hidden = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -742,12 +946,17 @@ function selectFromHash() {
   state.selectedId = match ? decodeURIComponent(match[1]) : null;
   state.detailKey = "";
   state.shownId = null;
+  state.lastRunStatus = null;
+  state.activeTab = "timeline";
   state.expanded.clear();
+  const sel = state.runs.find((run) => run.id === state.selectedId);
+  state.followBottom = Boolean(sel && (sel.status === "running" || sel.status === "queued"));
   $("jump").hidden = true;
   document.body.classList.toggle("has-selection", Boolean(state.selectedId));
   renderList();
   if (state.selectedId) {
     $("detail").replaceChildren(el("p", { class: "muted placeholder", text: "Loading..." }));
+    state.programmaticScrollUntil = Date.now() + 120;
     $("detail").scrollTop = 0;
     renderDetail(true);
   }
@@ -770,10 +979,23 @@ $("filter").addEventListener("input", renderList);
 $("status-filter").addEventListener("change", renderList);
 window.addEventListener("hashchange", selectFromHash);
 $("detail").addEventListener("scroll", () => {
-  if (nearBottom($("detail"))) $("jump").hidden = true;
+  if (Date.now() < state.programmaticScrollUntil) return;
+  const detail = $("detail");
+  if (nearBottom(detail)) {
+    $("jump").hidden = true;
+    const selected = state.runs.find((run) => run.id === state.selectedId);
+    if (selected && (selected.status === "running" || selected.status === "queued") && state.activeTab === "timeline") {
+      state.followBottom = true;
+    }
+  } else {
+    state.followBottom = false;
+  }
 }, { passive: true });
 $("jump").addEventListener("click", () => {
-  $("detail").scrollTop = $("detail").scrollHeight;
+  const detail = $("detail");
+  state.followBottom = true;
+  state.programmaticScrollUntil = Date.now() + 500;
+  detail.scrollTo({ top: detail.scrollHeight, behavior: "smooth" });
   $("jump").hidden = true;
 });
 
