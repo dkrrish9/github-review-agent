@@ -163,13 +163,13 @@ function copyButton(getText, label = "Copy", extraClass = "", icon = "copy") {
 const THEME_KEY = "review-agent-theme";
 const THEME_ORDER = ["carbon", "velvet", "graphite", "obsidian", "pine", "light", "auto"];
 const THEME_META = {
-  carbon: { label: "Carbon", dot: "#D98A5F", ring: "#1A1917" },
+  carbon: { label: "Claude", dot: "#D97757", ring: "#242320" },
   velvet: { label: "Velvet", dot: "#A5B4FC", ring: "#1D2030" },
-  graphite: { label: "Graphite", dot: "#E5E5E5", ring: "#121212" },
+  graphite: { label: "Graphite", dot: "#52A8FF", ring: "#121212" },
   obsidian: { label: "Obsidian", dot: "#7C8CFF", ring: "#12151C" },
   pine: { label: "Pine", dot: "#5EEAD4", ring: "#131A18" },
   light: { label: "Light", dot: "#4F46E5", ring: "#E7EBF2" },
-  auto: { label: "Auto", dot: "linear-gradient(135deg, #D98A5F 50%, #F8F9FB 50%)", ring: "rgba(150,150,150,0.35)" },
+  auto: { label: "Auto", dot: "linear-gradient(135deg, #D97757 50%, #F8F9FB 50%)", ring: "rgba(150,150,150,0.35)" },
 };
 
 function swatchDot(mode) {
