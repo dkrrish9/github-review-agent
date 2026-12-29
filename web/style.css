@@ -52,9 +52,9 @@
   --accent: #D97757;
   --accent-soft: rgba(217, 119, 87, 0.13);
   --accent-border: rgba(217, 119, 87, 0.32);
-  --status-success: #82A880;
-  --status-success-bg: rgba(130, 168, 128, 0.12);
-  --status-success-border: rgba(130, 168, 128, 0.26);
+  --status-success: #5EC27A;
+  --status-success-bg: rgba(94, 194, 122, 0.13);
+  --status-success-border: rgba(94, 194, 122, 0.30);
   --status-warn: #E0A458;
   --status-warn-bg: rgba(224, 164, 88, 0.12);
   --status-warn-border: rgba(224, 164, 88, 0.26);
@@ -91,9 +91,9 @@
     --accent: #D97757;
     --accent-soft: rgba(217, 119, 87, 0.13);
     --accent-border: rgba(217, 119, 87, 0.32);
-    --status-success: #82A880;
-    --status-success-bg: rgba(130, 168, 128, 0.12);
-    --status-success-border: rgba(130, 168, 128, 0.26);
+    --status-success: #5EC27A;
+    --status-success-bg: rgba(94, 194, 122, 0.13);
+    --status-success-border: rgba(94, 194, 122, 0.30);
     --status-warn: #E0A458;
     --status-warn-bg: rgba(224, 164, 88, 0.12);
     --status-warn-border: rgba(224, 164, 88, 0.26);

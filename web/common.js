@@ -163,7 +163,7 @@ function copyButton(getText, label = "Copy", extraClass = "", icon = "copy") {
 const THEME_KEY = "review-agent-theme";
 const THEME_ORDER = ["carbon", "velvet", "graphite", "obsidian", "pine", "light", "auto"];
 const THEME_META = {
-  carbon: { label: "Claude", dot: "#D97757", ring: "#242320" },
+  carbon: { label: "Ember", dot: "#D97757", ring: "#242320" },
   velvet: { label: "Velvet", dot: "#A5B4FC", ring: "#1D2030" },
   graphite: { label: "Graphite", dot: "#52A8FF", ring: "#121212" },
   obsidian: { label: "Obsidian", dot: "#7C8CFF", ring: "#12151C" },
