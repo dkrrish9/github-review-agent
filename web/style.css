@@ -333,6 +333,16 @@ code, pre {
   flex: none;
   z-index: 20;
 }
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-primary);
+  text-decoration: none;
+  min-width: 0;
+}
+.brand:hover { text-decoration: none; }
+.brand-mark { flex: none; display: block; }
 .topbar h1 {
   font-size: 14px;
   font-weight: 600;
