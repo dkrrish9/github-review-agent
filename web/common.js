@@ -161,7 +161,7 @@ function copyButton(getText, label = "Copy", extraClass = "", icon = "copy") {
 
 // Theme preference popover: Carbon (default), Velvet, Graphite, Obsidian, Pine, Light, Auto
 const THEME_KEY = "review-agent-theme";
-const THEME_ORDER = ["carbon", "velvet", "graphite", "obsidian", "pine", "light", "auto"];
+const THEME_ORDER = ["carbon", "graphite", "velvet", "obsidian", "pine", "light", "auto"];
 const THEME_META = {
   carbon: { label: "Ember", dot: "#D97757", ring: "#242320" },
   velvet: { label: "Velvet", dot: "#A5B4FC", ring: "#1D2030" },
