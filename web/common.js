@@ -159,55 +159,119 @@ function copyButton(getText, label = "Copy", extraClass = "", icon = "copy") {
   return btn;
 }
 
-// Theme preference: auto (system) -> obsidian -> pine -> light -> auto
+// Theme preference popover: Carbon (default), Velvet, Graphite, Obsidian, Pine, Light, Auto
 const THEME_KEY = "review-agent-theme";
-const THEME_ORDER = ["auto", "obsidian", "pine", "light"];
+const THEME_ORDER = ["carbon", "velvet", "graphite", "obsidian", "pine", "light", "auto"];
 const THEME_META = {
-  auto: { label: "Auto", icon: "monitor" },
-  obsidian: { label: "Obsidian", icon: "moon" },
-  pine: { label: "Pine", icon: "leaf" },
-  light: { label: "Light", icon: "sun" },
+  carbon: { label: "Carbon", dot: "#D98A5F", ring: "#1A1917" },
+  velvet: { label: "Velvet", dot: "#A5B4FC", ring: "#1D2030" },
+  graphite: { label: "Graphite", dot: "#E5E5E5", ring: "#121212" },
+  obsidian: { label: "Obsidian", dot: "#7C8CFF", ring: "#12151C" },
+  pine: { label: "Pine", dot: "#5EEAD4", ring: "#131A18" },
+  light: { label: "Light", dot: "#4F46E5", ring: "#E7EBF2" },
+  auto: { label: "Auto", dot: "linear-gradient(135deg, #D98A5F 50%, #F8F9FB 50%)", ring: "rgba(150,150,150,0.35)" },
 };
+
+function swatchDot(mode) {
+  const meta = THEME_META[mode] || THEME_META.carbon;
+  const dot = el("span", { class: "theme-swatch", "aria-hidden": "true" });
+  dot.style.background = meta.dot;
+  dot.style.boxShadow = `inset 0 0 0 1px ${meta.ring}`;
+  return dot;
+}
 
 function readTheme() {
   try {
     let val = localStorage.getItem(THEME_KEY);
-    if (val === "dark") val = "obsidian";
-    return THEME_ORDER.includes(val) ? val : "auto";
+    if (!val || val === "dark") return "carbon";
+    return THEME_ORDER.includes(val) ? val : "carbon";
   } catch {
-    return "auto";
+    return "carbon";
   }
 }
 
-function applyTheme(mode) {
-  if (mode === "obsidian" || mode === "pine" || mode === "light") {
-    document.documentElement.dataset.theme = mode;
-  } else {
+function applyTheme(mode, menuEl = null) {
+  if (mode === "auto") {
     delete document.documentElement.dataset.theme;
+  } else {
+    document.documentElement.dataset.theme = mode;
   }
   const btn = $("theme-toggle");
-  if (!btn) return;
-  const meta = THEME_META[mode] || THEME_META.auto;
-  btn.replaceChildren(svgIcon(meta.icon, 13), el("span", { text: meta.label }));
-  btn.title = `Theme: ${meta.label} (click to switch)`;
-  btn.setAttribute("aria-label", `Theme: ${meta.label}`);
+  if (btn) {
+    const meta = THEME_META[mode] || THEME_META.carbon;
+    btn.replaceChildren(swatchDot(mode), el("span", { text: meta.label }), svgIcon("chevron-down", 12));
+    btn.title = `Theme: ${meta.label} (click to choose)`;
+    btn.setAttribute("aria-label", `Theme: ${meta.label}`);
+  }
+  if (menuEl) {
+    for (const item of menuEl.querySelectorAll(".theme-option")) {
+      const active = item.dataset.themeValue === mode;
+      item.setAttribute("aria-checked", String(active));
+      const check = item.querySelector(".theme-check");
+      if (check) check.style.visibility = active ? "visible" : "hidden";
+    }
+  }
 }
 
 function initThemeToggle() {
   let current = readTheme();
-  applyTheme(current);
   const btn = $("theme-toggle");
-  if (!btn) return;
-  btn.addEventListener("click", () => {
-    const next = THEME_ORDER[(THEME_ORDER.indexOf(current) + 1) % THEME_ORDER.length];
-    current = next;
-    try {
-      if (next === "auto") localStorage.removeItem(THEME_KEY);
-      else localStorage.setItem(THEME_KEY, next);
-    } catch {
-      // Ignore storage errors
+  if (!btn) {
+    applyTheme(current);
+    return;
+  }
+  const picker = btn.closest(".theme-picker") || btn.parentElement;
+  const menu = el("div", { class: "theme-menu", role: "menu", hidden: true });
+
+  const closeMenu = () => {
+    menu.hidden = true;
+    btn.setAttribute("aria-expanded", "false");
+  };
+
+  for (const mode of THEME_ORDER) {
+    const meta = THEME_META[mode];
+    const check = svgIcon("check-sm", 13);
+    check.classList.add("theme-check");
+    const opt = el("button", {
+      type: "button",
+      class: "theme-option",
+      role: "menuitemradio",
+      "data-theme-value": mode,
+      "aria-checked": String(mode === current),
+      onclick: (ev) => {
+        ev.stopPropagation();
+        current = mode;
+        try {
+          localStorage.setItem(THEME_KEY, mode);
+        } catch {
+          // Ignore storage errors
+        }
+        applyTheme(current, menu);
+        closeMenu();
+      },
+    }, swatchDot(mode), el("span", { class: "theme-option-label", text: meta.label }), check);
+    menu.appendChild(opt);
+  }
+
+  picker.appendChild(menu);
+  applyTheme(current, menu);
+
+  btn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const open = menu.hidden;
+    menu.hidden = !open;
+    btn.setAttribute("aria-expanded", String(open));
+  });
+
+  document.addEventListener("click", (ev) => {
+    if (!menu.hidden && !picker.contains(ev.target)) closeMenu();
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !menu.hidden) {
+      closeMenu();
+      btn.focus();
     }
-    applyTheme(next);
   });
 }
 
