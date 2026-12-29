@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow">
   <title>Review Agent Activity</title>
-  <script>try{var t=localStorage.getItem("review-agent-theme");if(t==="dark"||t==="light")document.documentElement.dataset.theme=t;}catch(e){}</script>
-  <link rel="stylesheet" href="style.css?v=4">
+  <script>try{var t=localStorage.getItem("review-agent-theme");if(t==="dark")t="obsidian";if(t==="obsidian"||t==="pine"||t==="light")document.documentElement.dataset.theme=t;}catch(e){}</script>
+  <link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
   <header class="topbar">
@@ -24,17 +24,25 @@
 
   <div class="layout">
     <aside class="sidebar" id="sidebar">
-      <div class="filters">
-        <input id="filter" type="search" placeholder="Filter by repo, author or comment" aria-label="Filter">
-        <select id="status-filter" aria-label="Status">
-          <option value="">All statuses</option>
-          <option value="queued">Queued</option>
-          <option value="running">Running</option>
-          <option value="posted">Posted</option>
-          <option value="failed">Failed</option>
-          <option value="post_failed">Post failed</option>
-          <option value="interrupted">Interrupted</option>
-        </select>
+      <div class="filters-wrap">
+        <div class="filters">
+          <input id="filter" type="search" placeholder="Filter by repo, author or comment" aria-label="Filter">
+          <select id="status-filter" aria-label="Status">
+            <option value="">All statuses</option>
+            <option value="queued">Queued</option>
+            <option value="running">Running</option>
+            <option value="posted">Posted</option>
+            <option value="failed">Failed</option>
+            <option value="post_failed">Post failed</option>
+            <option value="interrupted">Interrupted</option>
+          </select>
+        </div>
+        <div id="quick-filters" class="quick-filters" role="group" aria-label="Quick status filter">
+          <button type="button" class="filter-pill" data-quick="all" aria-pressed="true">All</button>
+          <button type="button" class="filter-pill" data-quick="live" aria-pressed="false">Live</button>
+          <button type="button" class="filter-pill" data-quick="posted" aria-pressed="false">Posted</button>
+          <button type="button" class="filter-pill" data-quick="failed" aria-pressed="false">Failed</button>
+        </div>
       </div>
       <div id="sidebar-stats" class="sidebar-stats muted" hidden></div>
       <ol id="runs" class="runs"></ol>
@@ -50,7 +58,7 @@
 
   <script src="vendor/marked.min.js"></script>
   <script src="vendor/purify.min.js"></script>
-  <script src="common.js?v=4"></script>
-  <script src="app.js?v=4"></script>
+  <script src="common.js?v=5"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>

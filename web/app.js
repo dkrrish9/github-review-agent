@@ -1,8 +1,7 @@
 // Review agent activity viewer. Reads the records the agent writes under runs/:
 //   runs/index.json            every reply, newest first (each entry is a meta.json)
 //   runs/<id>/meta.json        the reply's details and its attempts
-//   runs/<id>/attempt-<n>.*    one attempt's events (.jsonl), or agy's output (.txt) in records
-//                              made before agy's events were kept
+//   runs/<id>/attempt-<n>.*    one attempt's events (.jsonl), or agy's output (.txt)
 //   runs/<id>/prompt.txt       the prompt sent to the model
 //   runs/<id>/reply.md         the comment that was posted
 "use strict";
@@ -19,11 +18,7 @@ const STATUS_LABELS = {
 };
 
 const ROLE_LABELS = { admin: "Admin", contributor: "Contributor (review only)" };
-
-// Pixels from the bottom of the detail pane that still count as "at the bottom"
 const BOTTOM_SLACK = 56;
-
-// Every reply sits in the queue for a moment; shorter waits than this aren't shown
 const WAIT_SHOWN_MS = 60000;
 
 const state = {
@@ -35,7 +30,10 @@ const state = {
   renderSeq: 0,
   expanded: new Set(),
   polling: false,
+  quickFilter: "all",
   activeTab: "timeline",
+  manualTab: false,
+  metaExpanded: false,
   followBottom: false,
   programmaticScrollUntil: 0,
   lastRunStatus: null,
@@ -61,7 +59,6 @@ function markdown(text) {
   return node;
 }
 
-// Only GitHub links from the record become clickable
 function githubLink(url, text, cls = "") {
   return typeof url === "string" && url.startsWith("https://github.com/")
     ? el("a", { href: url, target: "_blank", rel: "noopener noreferrer", class: cls || null, text })
@@ -81,7 +78,7 @@ function parseJsonLines(text) {
     try {
       events.push(JSON.parse(line));
     } catch {
-      // A partial last line while the attempt is still being written
+      // Partial line while the attempt is still being written
     }
   }
   return events;
@@ -132,12 +129,10 @@ function formatNumber(n) {
   return typeof n === "number" ? n.toLocaleString() : "";
 }
 
-// Replies waiting their turn, next in line first
 function queuedRuns() {
   return state.runs.filter((run) => run.status === "queued").sort((a, b) => a.queue_seq - b.queue_seq);
 }
 
-// 1 -> "next in line", 2 -> "2nd in line"
 function placeText(place) {
   if (place < 1) return "";
   if (place === 1) return "next in line";
@@ -149,8 +144,6 @@ function statusBadge(status) {
   return el("span", { class: `badge status-${status}`, text: STATUS_LABELS[status] || status || "Unknown" });
 }
 
-// Long tool output is shown in part, with a button for the rest. The key keeps
-// the box expanded and scrolled where it was when the page refreshes it
 function collapsibleOutput(text, isError, key) {
   const pre = el("pre", { class: isError ? "output error" : "output", "data-scroll-key": key });
   if (text.length <= OUTPUT_PREVIEW_CHARS || state.expanded.has(key)) {
@@ -171,8 +164,23 @@ function collapsibleOutput(text, isError, key) {
 }
 
 // ---------------------------------------------------------------------------
-// Run list
+// Quick filters & run list
 // ---------------------------------------------------------------------------
+function syncQuickFilterButtons() {
+  for (const btn of document.querySelectorAll("#quick-filters .filter-pill")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.quick === state.quickFilter));
+  }
+}
+
+function matchesQuickFilter(run) {
+  switch (state.quickFilter) {
+    case "live": return run.status === "running" || run.status === "queued";
+    case "posted": return run.status === "posted";
+    case "failed": return run.status === "failed" || run.status === "post_failed" || run.status === "interrupted";
+    default: return true;
+  }
+}
+
 async function loadIndex() {
   let text;
   try {
@@ -194,11 +202,11 @@ async function loadIndex() {
 function renderList() {
   const query = $("filter").value.trim().toLowerCase();
   const status = $("status-filter").value;
-  // Queued replies go on top, last in line first, since the list runs newest first
   const queued = queuedRuns();
   const ordered = [...queued].reverse().concat(state.runs.filter((run) => run.status !== "queued"));
   const runs = ordered.filter((run) => {
     if (status && run.status !== status) return false;
+    if (!status && !matchesQuickFilter(run)) return false;
     if (!query) return true;
     return [run.repo, run.author, run.comment, String(run.number)].join(" ").toLowerCase().includes(query);
   });
@@ -211,7 +219,7 @@ function renderList() {
     .filter((ms) => ms != null && ms >= 0);
   const avgMs = durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length : null;
 
-  $("summary").textContent = `${state.runs.length} ${state.runs.length === 1 ? "reply" : "replies"} recorded` +
+  $("summary").textContent = `${state.runs.length} ${state.runs.length === 1 ? "reply" : "replies"}` +
     (queued.length ? ` · ${queued.length} queued` : "");
   $("live").hidden = running === 0;
   $("empty").hidden = state.runs.length > 0;
@@ -246,7 +254,7 @@ function renderList() {
           el("div", { class: "run-comment", text: run.comment || "" }),
           el(
             "div",
-            { class: "run-meta muted" },
+            { class: "run-meta" },
             `@${run.author}`,
             run.role === "contributor" ? " (contributor)" : "",
             ...(run.status === "queued"
@@ -275,29 +283,33 @@ function defaultIconForKind(kind) {
   }
 }
 
-function toolIconForName(name) {
+function toolMeta(name) {
   switch (name) {
+    case "run_command":
+    case "Bash":
+      return { icon: "terminal", cls: "event-tool-cmd" };
     case "read_file":
     case "view_file":
     case "Read":
     case "Edit":
     case "Write":
-      return "file";
+      return { icon: "file", cls: "event-tool-file" };
     case "grep_search":
     case "find_by_name":
     case "search_web":
     case "Grep":
     case "Glob":
     case "WebSearch":
-      return "search";
+      return { icon: "search", cls: "event-tool" };
     default:
-      return "terminal";
+      return { icon: "terminal", cls: "event-tool" };
   }
 }
 
 function item(kind, label, body, extra = {}) {
   const iconName = extra.icon || defaultIconForKind(kind);
-  return el("li", { class: `event event-${kind}${extra.nested ? " nested" : ""}` },
+  const cls = `event event-${kind}${extra.eventClass ? " " + extra.eventClass : ""}${extra.nested ? " nested" : ""}`;
+  return el("li", { class: cls },
     el("div", { class: "event-node" }, svgIcon(iconName, 12)),
     el("div", { class: "event-content" },
       extra.hideLabel ? null : el("div", { class: "event-label", text: label }),
@@ -322,26 +334,17 @@ function toolResultText(block) {
 function toolSummary(name, input, cwd) {
   const rel = (path) => (cwd && typeof path === "string" && path.startsWith(cwd + "/") ? path.slice(cwd.length + 1) : path);
   switch (name) {
-    case "Bash":
-      return input.command;
-    case "Read":
-      return rel(input.file_path) + (input.offset ? ` (from line ${input.offset})` : "");
-    case "Grep":
-      return `${input.pattern}${input.path ? " in " + rel(input.path) : ""}${input.glob ? " (" + input.glob + ")" : ""}`;
-    case "Glob":
-      return input.pattern + (input.path ? " in " + rel(input.path) : "");
+    case "Bash": return input.command;
+    case "Read": return rel(input.file_path) + (input.offset ? ` (from line ${input.offset})` : "");
+    case "Grep": return `${input.pattern}${input.path ? " in " + rel(input.path) : ""}${input.glob ? " (" + input.glob + ")" : ""}`;
+    case "Glob": return input.pattern + (input.path ? " in " + rel(input.path) : "");
     case "Edit":
-    case "Write":
-      return rel(input.file_path);
-    case "WebFetch":
-      return input.url;
-    case "WebSearch":
-      return input.query;
+    case "Write": return rel(input.file_path);
+    case "WebFetch": return input.url;
+    case "WebSearch": return input.query;
     case "Task":
-    case "Agent":
-      return input.description || "";
-    default:
-      return JSON.stringify(input);
+    case "Agent": return input.description || "";
+    default: return JSON.stringify(input);
   }
 }
 
@@ -389,7 +392,6 @@ function thinkingBlock(text, key, isRunning = false) {
   return item("thinking", "Thinking", details, { hideLabel: true, icon: "spark" });
 }
 
-// Claude Code CLI: the stream-json event log
 function renderCliAttempt(events, run, attempt) {
   const isRunning = attempt?.status === "running";
   const results = new Map();
@@ -423,6 +425,7 @@ function renderCliAttempt(events, run, attempt) {
           const output = results.get(block.id);
           const outputText = toolResultText(output);
           const summary = toolSummary(block.name, block.input || {}, cwd);
+          const meta = toolMeta(block.name);
           items.push(item("tool", block.name, el("div", {},
             toolCallBox(summary, block.name === "Bash"),
             block.input?.description ? el("div", { class: "muted small", text: block.input.description }) : null,
@@ -431,7 +434,7 @@ function renderCliAttempt(events, run, attempt) {
               : el("details", { "data-key": `out-${block.id}` },
                   el("summary", { text: output.is_error ? "Error output" : `Output (${formatNumber(outputText.length)} characters)` }),
                   collapsibleOutput(outputText, output.is_error, `out-${block.id}`))
-          ), { nested, icon: toolIconForName(block.name) }));
+          ), { nested, icon: meta.icon, eventClass: meta.cls }));
         }
       }
     } else if (event.type === "result") {
@@ -443,17 +446,13 @@ function renderCliAttempt(events, run, attempt) {
   return items;
 }
 
-// What an agy tool call did, from its parameters
 function agyToolSummary(name, params, cwd) {
   const rel = (path) => (cwd && typeof path === "string" && path.startsWith(cwd + "/") ? path.slice(cwd.length + 1) : path);
   const path = params.AbsolutePath || params.Path || params.FilePath || params.TargetFile || params.DirectoryPath;
   switch (name) {
-    case "run_command":
-      return params.CommandLine || JSON.stringify(params);
-    case "grep_search":
-      return `${params.Query || params.Pattern || ""}${params.SearchPath ? " in " + rel(params.SearchPath) : ""}`;
-    case "find_by_name":
-      return `${params.Pattern || ""}${params.SearchDirectory ? " in " + rel(params.SearchDirectory) : ""}`;
+    case "run_command": return params.CommandLine || JSON.stringify(params);
+    case "grep_search": return `${params.Query || params.Pattern || ""}${params.SearchPath ? " in " + rel(params.SearchPath) : ""}`;
+    case "find_by_name": return `${params.Pattern || ""}${params.SearchDirectory ? " in " + rel(params.SearchDirectory) : ""}`;
     default:
       if (path) {
         const lines = params.StartLine ? ` (lines ${params.StartLine}${params.EndLine ? "-" + params.EndLine : ""})` : "";
@@ -463,10 +462,6 @@ function agyToolSummary(name, params, cwd) {
   }
 }
 
-// Antigravity CLI: its stream-json events. Each step (a tool call, or text the model writes) comes
-// as updates with the same step_index: an ACTIVE one when it starts, text deltas as it is
-// written, and a DONE one at the end. Lines that aren't JSON are agy's own messages, such as an
-// unknown model or a timeout.
 function renderAgyAttempt(text, run, attempt) {
   const isRunning = attempt?.status === "running";
   const items = [];
@@ -489,7 +484,6 @@ function renderAgyAttempt(text, run, attempt) {
     try {
       event = JSON.parse(line);
     } catch {
-      // A partial last line while the attempt is still being written
       if (i < lines.length - 1) raw.push(line);
       return;
     }
@@ -540,6 +534,7 @@ function renderAgyAttempt(text, run, attempt) {
       const output = step.tool?.output;
       const summary = agyToolSummary(toolName, params, cwd);
       const key = `agy-${run.id}-${attempt?.n || 1}-${step.index ?? idx}`;
+      const meta = toolMeta(toolName);
       return [item("tool", toolName, el("div", {},
         toolCallBox(summary, toolName === "run_command"),
         step.state === "ACTIVE"
@@ -548,7 +543,7 @@ function renderAgyAttempt(text, run, attempt) {
             ? null
             : el("details", { "data-key": key },
                 el("summary", { text: `Output (${formatNumber(String(output).length)} characters)` }),
-                collapsibleOutput(String(output), false, key))), { icon: toolIconForName(toolName) })];
+                collapsibleOutput(String(output), false, key))), { icon: meta.icon, eventClass: meta.cls })];
     }
     if (step.type === "agent_response") {
       const out = [];
@@ -562,7 +557,6 @@ function renderAgyAttempt(text, run, attempt) {
   });
 }
 
-// Claude API: the server-sent events of one streamed request
 function renderApiAttempt(events, run, attempt) {
   const isRunning = attempt?.status === "running";
   const blocks = [];
@@ -584,11 +578,7 @@ function renderApiAttempt(events, run, attempt) {
       items.push(item("error", "Error", `${event.error?.type}: ${event.error?.message}`));
     } else if (event.type === "http_error") {
       let message = event.body;
-      try {
-        message = JSON.parse(event.body).error?.message || event.body;
-      } catch {
-        // Not JSON; show it as it is
-      }
+      try { message = JSON.parse(event.body).error?.message || event.body; } catch {}
       items.push(item("error", `HTTP ${event.status}`, message));
     }
   }
@@ -611,7 +601,6 @@ function renderApiAttempt(events, run, attempt) {
   return items;
 }
 
-// OpenAI-compatible API (NVIDIA NIM, Gemini OpenAI endpoint, OpenRouter, Groq, etc.): SSE chunks
 function renderOpenAiAttempt(events, run, attempt) {
   const isRunning = attempt?.status === "running";
   let model = "";
@@ -626,9 +615,7 @@ function renderOpenAiAttempt(events, run, attempt) {
       try {
         const parsed = JSON.parse(event.body);
         message = parsed.error?.message || parsed.detail || parsed.message || event.body;
-      } catch {
-        // Not JSON; show as is
-      }
+      } catch {}
       items.push(item("error", `HTTP ${event.status}`, message));
       continue;
     }
@@ -692,7 +679,7 @@ async function renderAttempt(run, attempt) {
     el("h3", {},
       `Attempt ${attempt.n}: ${attempt.backend}, ${modelName(attempt.model)}`,
       el("span", { class: `badge attempt-${attempt.status}`, text: label }),
-      el("span", { class: "muted small attempt-meta" },
+      el("span", { class: "attempt-meta" },
         liveDuration(attempt.started_at, attempt.finished_at, attempt.effort ? `effort ${attempt.effort} · ` : "", ""))),
     el("ol", { class: "timeline" }, body));
 }
@@ -703,35 +690,33 @@ function renderBackendsChain(run) {
   const attempts = run.attempts || [];
   const children = [];
   list.forEach((b, idx) => {
-    if (idx > 0) children.push(el("span", { class: "muted small", text: "→" }));
-    let cls = "badge";
+    if (idx > 0) children.push(el("span", { class: "backend-arrow", text: "→" }));
+    let cls = "backend-pill";
     let label = b;
-    if (run.status === "running" && run.active_backend === b) {
-      cls = "badge attempt-running";
-      label = `${b} · active`;
-    } else if (run.answered_by?.backend === b) {
-      cls = "badge attempt-ok";
+    if (run.answered_by?.backend === b) {
+      cls = "backend-pill winner";
       label = `${b} · answered`;
-    } else if (attempts.some((a) => a.backend === b && a.status === "quota")) {
-      cls = "badge attempt-quota";
-      label = `${b} · quota`;
-    } else if (attempts.some((a) => a.backend === b && a.status === "failed")) {
-      cls = "badge attempt-failed";
-      label = `${b} · failed`;
+    } else if (run.status === "running" && run.active_backend === b) {
+      cls = "backend-pill active";
+      label = `${b} · active`;
+    } else if (attempts.some((a) => a.backend === b && (a.status === "quota" || a.status === "failed"))) {
+      cls = "backend-pill failed";
+      const failed = attempts.find((a) => a.backend === b && (a.status === "quota" || a.status === "failed"));
+      label = `${b} · ${failed.status}`;
     }
     children.push(el("span", { class: cls, text: label }));
   });
-  return el("span", { class: "backend-chain" }, children);
+  return el("div", { class: "backend-chain-wrap" }, el("span", { class: "backend-chain" }, children));
 }
 
 // ---------------------------------------------------------------------------
 // Run detail
 // ---------------------------------------------------------------------------
-function metaItem(label, value) {
+function metaItem(label, value, mono = false) {
   if (!value) return null;
   return el("div", { class: "meta-item" },
     el("div", { class: "meta-label", text: label }),
-    el("div", { class: "meta-value" }, value));
+    el("div", { class: mono ? "meta-value mono" : "meta-value" }, value));
 }
 
 function metaRowFull(label, value) {
@@ -745,9 +730,6 @@ function nearBottom(node) {
   return node.scrollTop + node.clientHeight >= node.scrollHeight - BOTTOM_SLACK;
 }
 
-// Swap in freshly rendered content while preserving disclosure states and scroll
-// offsets. When shouldFollow is true (active live run and user hasn't scrolled
-// away), smoothly stick to the bottom so new Thinking & tool steps stream into view.
 function swapDetail(sections, shouldFollow = false) {
   const detail = $("detail");
   const open = new Map([...detail.querySelectorAll("details[data-key]")].map((node) => [node.dataset.key, node.open]));
@@ -792,7 +774,6 @@ async function renderDetail(force = false) {
     return;
   }
 
-  // Re-render only when something changed
   const attemptSizes = [];
   for (const attempt of run.attempts || []) {
     try {
@@ -802,11 +783,17 @@ async function renderDetail(force = false) {
       attemptSizes.push("?");
     }
   }
+
+  // Smart default tab: Timeline for live runs, Final Reply for posted runs
+  if (!state.manualTab) {
+    state.activeTab = (run.status === "posted" || run.status === "post_failed") ? "reply" : "timeline";
+  }
+
   const place = run.status === "queued" ? queuedRuns().findIndex((queued) => queued.id === run.id) + 1 : 0;
-  const key = JSON.stringify([run, attemptSizes, place, state.activeTab]);
+  const key = JSON.stringify([run, attemptSizes, place, state.activeTab, state.metaExpanded]);
   if (id !== state.selectedId || (!force && key === state.detailKey)) return;
   state.detailKey = key;
-  // Another reply being selected, or a newer render, makes this one stale
+
   const seq = ++state.renderSeq;
   const stale = () => seq !== state.renderSeq || id !== state.selectedId;
 
@@ -814,20 +801,41 @@ async function renderDetail(force = false) {
   const wasSameRun = state.shownId === id;
   const justFinished = wasSameRun && (state.lastRunStatus === "running" || state.lastRunStatus === "queued") && !isLiveRun;
 
-  const backLink = el("a", { href: "#", class: "back" }, svgIcon("arrow-left", 14), "All replies");
-  const replyLink = run.reply_url
-    ? el("a", { href: run.reply_url, target: "_blank", rel: "noopener noreferrer", class: "external-link" },
-        "View on GitHub", svgIcon("external", 12))
-    : null;
+  // Fetch reply & prompt in parallel
+  let replyText = null;
+  if (run.status === "posted" || run.status === "post_failed") {
+    try { replyText = await fetchText(`runs/${encodeURIComponent(id)}/reply.md`); } catch { replyText = null; }
+  }
+  let promptText = null;
+  try { promptText = await fetchText(`runs/${encodeURIComponent(id)}/prompt.txt`); } catch { promptText = null; }
 
+  const targetUrl = run.reply_url || run.url;
+
+  // Sticky mobile master-detail top bar
+  const mobileBar = el("div", { class: "mobile-detail-bar" },
+    el("a", { href: "#", class: "back-btn" }, svgIcon("arrow-left", 14), "Runs"),
+    el("span", { class: "mobile-detail-title", text: `${run.repo} #${run.number}` }),
+    statusBadge(run.status),
+    targetUrl
+      ? el("a", { href: targetUrl, target: "_blank", rel: "noopener noreferrer", class: "mobile-gh-btn", "aria-label": "View on GitHub" },
+          svgIcon("external", 14))
+      : null);
+
+  // Desktop header with actionable CTAs
   const header = el("div", { class: "detail-header" },
-    backLink,
-    el("div", { class: "detail-header-row" },
-      el("h2", {}, githubLink(run.url, `${run.repo} #${run.number}`), " ", statusBadge(run.status)),
-      replyLink));
+    el("div", { class: "detail-title-group" },
+      el("h2", {}, githubLink(run.url, `${run.repo} #${run.number}`)),
+      statusBadge(run.status)),
+    el("div", { class: "detail-actions" },
+      targetUrl
+        ? el("a", { href: targetUrl, target: "_blank", rel: "noopener noreferrer", class: "cta-btn primary" },
+            svgIcon("external", 13), "View on GitHub")
+        : null,
+      run.checkout ? copyButton(() => run.checkout, "Copy SHA", "", "git-commit") : null,
+      replyText != null ? copyButton(() => replyText, "Copy Reply", "", "copy") : null));
 
   const comment = el("div", { class: "comment" },
-    el("div", { class: "muted small" }, githubLink(run.comment_url, `@${run.author} commented`), ` · ${formatTime(run.started_at || run.queued_at)}`),
+    el("div", { class: "comment-meta" }, githubLink(run.comment_url, `@${run.author} commented`), ` · ${formatTime(run.started_at || run.queued_at)}`),
     el("div", { class: "comment-text", text: run.comment || "" }));
 
   const waited = between(run.queued_at, run.started_at);
@@ -843,58 +851,82 @@ async function renderDetail(force = false) {
     metaItem("Mode", run.review_mode === "hackathon" ? "Hackathon" : ""),
     metaItem("Stack lenses", run.stack_lenses),
     metaItem("API files", run.api_full_files),
-    metaItem("Checkout", run.checkout ? `commit ${run.checkout}` : ""),
+    metaItem("Checkout", run.checkout ? `commit ${run.checkout}` : "", true),
     metaItem("Duration", run.started_at ? liveDuration(run.started_at, run.finished_at, "", run.finished_at ? "" : " so far") : ""),
   ].filter(Boolean);
 
-  const metaCard = el("div", { class: "meta-card" },
-    el("div", { class: "meta-grid" }, gridItems),
-    metaRowFull("Backends", renderBackendsChain(run)),
-    metaRowFull("CI", run.ci),
-    metaRowFull("Repo rules", run.repo_rules));
+  const summaryBits = [
+    run.answered_by ? modelName(run.answered_by.model) : (run.requested_model ? modelName(run.requested_model) : ""),
+    run.started_at ? liveDuration(run.started_at, run.finished_at, "", "") : "",
+    run.stack_lenses || "",
+  ].filter(Boolean);
 
-  // Fetch optional reply & prompt files in parallel
-  let replyText = null;
-  if (run.status === "posted" || run.status === "post_failed") {
-    try {
-      replyText = await fetchText(`runs/${encodeURIComponent(id)}/reply.md`);
-    } catch {
-      replyText = null;
-    }
-  }
-  let promptText = null;
-  try {
-    promptText = await fetchText(`runs/${encodeURIComponent(id)}/prompt.txt`);
-  } catch {
-    promptText = null;
-  }
+  const metaCard = el("div", { class: `meta-card${state.metaExpanded ? " meta-open" : ""}` },
+    el("div", { class: "meta-mobile-summary" },
+      el("div", { class: "meta-summary-chips" },
+        summaryBits.map((bit, i) => el("span", {}, i > 0 ? "· " : "", bit))),
+      el("button", {
+        type: "button",
+        class: "meta-toggle-btn",
+        "aria-expanded": String(state.metaExpanded),
+        onclick: () => {
+          state.metaExpanded = !state.metaExpanded;
+          metaCard.classList.toggle("meta-open", state.metaExpanded);
+          const btn = metaCard.querySelector(".meta-toggle-btn");
+          if (btn) btn.setAttribute("aria-expanded", String(state.metaExpanded));
+        },
+      }, "Details", svgIcon("chevron-down", 13))),
+    el("div", { class: "meta-card-body" },
+      el("div", { class: "meta-grid" }, gridItems),
+      metaRowFull("Backends", renderBackendsChain(run)),
+      metaRowFull("CI", run.ci),
+      metaRowFull("Repo rules", run.repo_rules)));
 
   const switchTab = (tab) => {
     if (state.activeTab === tab) return;
+    state.manualTab = true;
     state.activeTab = tab;
     if (tab !== "timeline") $("jump").hidden = true;
     renderDetail(true);
   };
 
-  const viewTabs = el("div", { class: "view-tabs", role: "tablist" },
-    el("button", {
-      type: "button",
-      role: "tab",
-      "aria-selected": String(state.activeTab === "timeline"),
-      onclick: () => switchTab("timeline"),
-    }, "Timeline", (run.attempts?.length ? el("span", { class: "view-tab-meta", text: String(run.attempts.length) }) : null)),
-    el("button", {
-      type: "button",
-      role: "tab",
-      "aria-selected": String(state.activeTab === "reply"),
-      onclick: () => switchTab("reply"),
-    }, "Final Reply"),
-    el("button", {
-      type: "button",
-      role: "tab",
-      "aria-selected": String(state.activeTab === "prompt"),
-      onclick: () => switchTab("prompt"),
-    }, "Prompt", promptText != null ? el("span", { class: "view-tab-meta", text: formatNumber(promptText.length) }) : null));
+  const toggleAllBtn = state.activeTab === "timeline"
+    ? el("button", {
+        type: "button",
+        id: "timeline-toggle-all",
+        class: "ghost-btn",
+        onclick: (ev) => {
+          const disclosures = [...$("detail").querySelectorAll(".attempt details[data-key]")];
+          const shouldOpen = disclosures.some((d) => !d.open);
+          for (const d of disclosures) d.open = shouldOpen;
+          ev.currentTarget.replaceChildren(
+            svgIcon("chevrons-up-down", 13),
+            el("span", { text: shouldOpen ? "Collapse all" : "Expand all" }));
+        },
+      }, svgIcon("chevrons-up-down", 13), el("span", { text: "Expand all" }))
+    : null;
+
+  const tabsBar = el("div", { class: "tabs-bar" },
+    el("div", { class: "view-tabs", role: "tablist" },
+      el("button", {
+        type: "button",
+        role: "tab",
+        "aria-selected": String(state.activeTab === "timeline"),
+        onclick: () => switchTab("timeline"),
+      }, "Timeline", run.attempts?.length ? el("span", { class: "view-tab-meta", text: String(run.attempts.length) }) : null),
+      el("button", {
+        type: "button",
+        role: "tab",
+        "aria-selected": String(state.activeTab === "reply"),
+        onclick: () => switchTab("reply"),
+      }, "Final Reply"),
+      el("button", {
+        type: "button",
+        role: "tab",
+        "aria-selected": String(state.activeTab === "prompt"),
+        onclick: () => switchTab("prompt"),
+      }, "Prompt", promptText != null ? el("span", { class: "view-tab-meta", text: formatNumber(promptText.length) }) : null)),
+    toggleAllBtn);
 
   const bodySections = [];
   if (state.activeTab === "timeline") {
@@ -927,11 +959,23 @@ async function renderDetail(force = false) {
   }
 
   if (stale()) return;
-  const inner = el("div", { class: "detail-inner" }, header, comment, metaCard, viewTabs, ...bodySections);
+  const inner = el("div", { class: "detail-inner" }, mobileBar, header, comment, metaCard, tabsBar, ...bodySections);
 
   if (!wasSameRun && isLiveRun) state.followBottom = true;
   const shouldFollow = state.activeTab === "timeline" && state.followBottom && (isLiveRun || justFinished);
   const grewBelow = swapDetail([inner], shouldFollow);
+
+  // Sync Expand/Collapse button label with actual disclosure state
+  if (state.activeTab === "timeline") {
+    const btn = $("timeline-toggle-all");
+    if (btn) {
+      const disclosures = [...$("detail").querySelectorAll(".attempt details[data-key]")];
+      const anyClosed = disclosures.some((d) => !d.open);
+      btn.replaceChildren(
+        svgIcon("chevrons-up-down", 13),
+        el("span", { text: anyClosed ? "Expand all" : "Collapse all" }));
+    }
+  }
 
   state.shownId = id;
   state.lastRunStatus = run.status;
@@ -947,7 +991,8 @@ function selectFromHash() {
   state.detailKey = "";
   state.shownId = null;
   state.lastRunStatus = null;
-  state.activeTab = "timeline";
+  state.manualTab = false;
+  state.metaExpanded = false;
   state.expanded.clear();
   const sel = state.runs.find((run) => run.id === state.selectedId);
   state.followBottom = Boolean(sel && (sel.status === "running" || sel.status === "queued"));
@@ -963,7 +1008,6 @@ function selectFromHash() {
 }
 
 async function poll() {
-  // A slow poll must not overlap the next one
   if (state.polling) return;
   state.polling = true;
   try {
@@ -976,7 +1020,19 @@ async function poll() {
 }
 
 $("filter").addEventListener("input", renderList);
-$("status-filter").addEventListener("change", renderList);
+$("status-filter").addEventListener("change", () => {
+  state.quickFilter = "all";
+  syncQuickFilterButtons();
+  renderList();
+});
+for (const btn of document.querySelectorAll("#quick-filters .filter-pill")) {
+  btn.addEventListener("click", () => {
+    state.quickFilter = btn.dataset.quick || "all";
+    $("status-filter").value = "";
+    syncQuickFilterButtons();
+    renderList();
+  });
+}
 window.addEventListener("hashchange", selectFromHash);
 $("detail").addEventListener("scroll", () => {
   if (Date.now() < state.programmaticScrollUntil) return;

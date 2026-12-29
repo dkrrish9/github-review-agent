@@ -27,7 +27,7 @@ function modelName(id) {
   return `Claude ${family} ${match[2]}${match[3] ? "." + match[3] : ""}`;
 }
 
-// Crisp 14x14 monochrome stroke-only inline SVGs (no raw HTML injection)
+// Crisp stroke-only inline SVGs (no raw HTML injection, zero external deps)
 const SVG_NS = "http://www.w3.org/2000/svg";
 const ICON_PATHS = {
   sun: [
@@ -36,6 +36,10 @@ const ICON_PATHS = {
   ],
   moon: [
     ["path", { d: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" }],
+  ],
+  leaf: [
+    ["path", { d: "M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z" }],
+    ["path", { d: "M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" }],
   ],
   monitor: [
     ["rect", { x: 2, y: 3, width: 20, height: 14, rx: 2 }],
@@ -72,8 +76,18 @@ const ICON_PATHS = {
     ["rect", { x: 9, y: 9, width: 13, height: 13, rx: 2 }],
     ["path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }],
   ],
+  "git-commit": [
+    ["circle", { cx: 12, cy: 12, r: 3 }],
+    ["path", { d: "M3 12h6M15 12h6" }],
+  ],
   "arrow-left": [
     ["path", { d: "M19 12H5M12 19l-7-7 7-7" }],
+  ],
+  "chevron-down": [
+    ["path", { d: "m6 9 6 6 6-6" }],
+  ],
+  "chevrons-up-down": [
+    ["path", { d: "m7 15 5 5 5-5M7 9l5-5 5 5" }],
   ],
   external: [
     ["path", { d: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3" }],
@@ -90,7 +104,7 @@ function svgIcon(name, size = 14) {
   svg.setAttribute("height", String(size));
   svg.setAttribute("fill", "none");
   svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "1.9");
+  svg.setAttribute("stroke-width", "1.85");
   svg.setAttribute("stroke-linecap", "round");
   svg.setAttribute("stroke-linejoin", "round");
   svg.setAttribute("aria-hidden", "true");
@@ -104,7 +118,7 @@ function svgIcon(name, size = 14) {
   return svg;
 }
 
-function copyButton(getText, label = "Copy") {
+function copyButton(getText, label = "Copy", extraClass = "", icon = "copy") {
   let timer = null;
   const setLabel = (iconName, text, copied = false) => {
     btn.replaceChildren(svgIcon(iconName, 13), el("span", { text }));
@@ -112,7 +126,7 @@ function copyButton(getText, label = "Copy") {
   };
   const btn = el("button", {
     type: "button",
-    class: "copy-btn",
+    class: `copy-btn${extraClass ? " " + extraClass : ""}`,
     "aria-label": label,
     onclick: async (ev) => {
       ev.preventDefault();
@@ -133,30 +147,32 @@ function copyButton(getText, label = "Copy") {
         }
         setLabel("check-sm", "Copied", true);
         clearTimeout(timer);
-        timer = setTimeout(() => setLabel("copy", label, false), 1500);
+        timer = setTimeout(() => setLabel(icon, label, false), 1500);
       } catch {
         setLabel("alert", "Failed", false);
         clearTimeout(timer);
-        timer = setTimeout(() => setLabel("copy", label, false), 1500);
+        timer = setTimeout(() => setLabel(icon, label, false), 1500);
       }
     },
   });
-  setLabel("copy", label, false);
+  setLabel(icon, label, false);
   return btn;
 }
 
-// Theme preference: auto (system) -> dark (Obsidian) -> light -> auto
+// Theme preference: auto (system) -> obsidian -> pine -> light -> auto
 const THEME_KEY = "review-agent-theme";
-const THEME_ORDER = ["auto", "dark", "light"];
+const THEME_ORDER = ["auto", "obsidian", "pine", "light"];
 const THEME_META = {
   auto: { label: "Auto", icon: "monitor" },
-  dark: { label: "Dark", icon: "moon" },
+  obsidian: { label: "Obsidian", icon: "moon" },
+  pine: { label: "Pine", icon: "leaf" },
   light: { label: "Light", icon: "sun" },
 };
 
 function readTheme() {
   try {
-    const val = localStorage.getItem(THEME_KEY);
+    let val = localStorage.getItem(THEME_KEY);
+    if (val === "dark") val = "obsidian";
     return THEME_ORDER.includes(val) ? val : "auto";
   } catch {
     return "auto";
@@ -164,12 +180,15 @@ function readTheme() {
 }
 
 function applyTheme(mode) {
-  if (mode === "dark" || mode === "light") document.documentElement.dataset.theme = mode;
-  else delete document.documentElement.dataset.theme;
+  if (mode === "obsidian" || mode === "pine" || mode === "light") {
+    document.documentElement.dataset.theme = mode;
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
   const btn = $("theme-toggle");
   if (!btn) return;
   const meta = THEME_META[mode] || THEME_META.auto;
-  btn.replaceChildren(svgIcon(meta.icon, 14), el("span", { text: meta.label }));
+  btn.replaceChildren(svgIcon(meta.icon, 13), el("span", { text: meta.label }));
   btn.title = `Theme: ${meta.label} (click to switch)`;
   btn.setAttribute("aria-label", `Theme: ${meta.label}`);
 }
