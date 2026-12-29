@@ -170,9 +170,9 @@
   --accent: #52A8FF;
   --accent-soft: rgba(82, 168, 255, 0.12);
   --accent-border: rgba(82, 168, 255, 0.30);
-  --status-success: #34D399;
-  --status-success-bg: rgba(52, 211, 153, 0.10);
-  --status-success-border: rgba(52, 211, 153, 0.24);
+  --status-success: #56B881;
+  --status-success-bg: rgba(86, 184, 129, 0.10);
+  --status-success-border: rgba(86, 184, 129, 0.24);
   --status-warn: #FBBF24;
   --status-warn-bg: rgba(251, 191, 36, 0.12);
   --status-warn-border: rgba(251, 191, 36, 0.28);
